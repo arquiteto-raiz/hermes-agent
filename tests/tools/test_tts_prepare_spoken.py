@@ -113,7 +113,7 @@ class TestSharedCleanerWiring:
         assert "degrees Celsius" in cleaned
         assert "\n" not in cleaned
 
-    def test_gateway_prepare_tts_text_strips_think_blocks(self):
+    def test_gateway_prepare_tts_text_requires_explicit_speak_marker(self):
         from gateway.config import Platform, PlatformConfig
         from gateway.platforms.base import BasePlatformAdapter
 
@@ -136,6 +136,5 @@ class TestSharedCleanerWiring:
                 return {"id": chat_id, "type": "dm"}
 
         adapter = _DummyAdapter()
-        spoken = adapter.prepare_tts_text("<think>plan</think>Hello there")
-        assert "plan" not in spoken
-        assert "Hello there" in spoken
+        assert adapter.prepare_tts_text("<think>plan</think>Hello there") == ""
+        assert adapter.prepare_tts_text("Details\n::speak{Hello there}") == "Hello there"

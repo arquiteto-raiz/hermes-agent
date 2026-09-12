@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import inspect
 import ipaddress
+import json
 import logging
 import os
 import random
@@ -22,6 +23,41 @@ from urllib.parse import urlsplit
 from utils import normalize_proxy_url
 
 logger = logging.getLogger(__name__)
+
+_SPEAK_MARKER_RE = re.compile(r'^::speak\{([^{}]*)\}\s*$', flags=re.M)
+_SPEAK_MANGLED_RE = re.compile(r'::\s+speak\{([^{}]*)\}', flags=re.I)
+_TONE_MARKER_RE = re.compile(r'^::tone\{([^{}]*)\}\s*$', flags=re.M)
+_TONE_MANGLED_RE = re.compile(r'::\s+tone\{([^{}]*)\}', flags=re.I)
+_TONE_KV_RE = re.compile(r'([A-Za-z_]+)\s*=\s*([-+]?\d*\.?\d+)')
+_TONE_ALIAS = {'ex': 'exaggeration', 'cfg': 'cfg_weight', 'temp': 'temperature'}
+_TONE_KNOWN = {'exaggeration', 'cfg_weight', 'temperature', 'repetition_penalty', 'min_p', 'top_p'}
+
+
+def _extract_speak_markers(text: str) -> tuple[str, list[str]]:
+    """Return display text without voice-control markers and marked spoken lines."""
+    if not text:
+        return text, []
+    spoken = [line.strip() for line in _SPEAK_MARKER_RE.findall(text) if line.strip()]
+    spoken.extend(line.strip() for line in _SPEAK_MANGLED_RE.findall(text) if line.strip())
+    clean = _SPEAK_MARKER_RE.sub('', text)
+    clean = _SPEAK_MANGLED_RE.sub('', clean)
+    clean = _TONE_MARKER_RE.sub('', clean)
+    clean = _TONE_MANGLED_RE.sub('', clean)
+    return re.sub(r'\n{3,}', '\n\n', clean).strip(), spoken
+
+
+def _parse_tone_markers(text: str) -> dict[str, float]:
+    """Return recognized per-render TTS overrides authored in ``::tone{...}``."""
+    knobs: dict[str, float] = {}
+    for group in _TONE_MARKER_RE.findall(text) + _TONE_MANGLED_RE.findall(text):
+        for key, value in _TONE_KV_RE.findall(group):
+            key = _TONE_ALIAS.get(key.lower(), key.lower())
+            if key in _TONE_KNOWN:
+                try:
+                    knobs[key] = float(value)
+                except ValueError:
+                    continue
+    return knobs
 
 
 def _consume_detached_handler_exception(task: "asyncio.Task") -> None:
@@ -2702,16 +2738,13 @@ class BasePlatformAdapter(ABC):
         return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
 
     def prepare_tts_text(self, text: str) -> str:
-        """Chat Markdown -> transcript-like spoken script (reasoning blocks removed,
-        headings/bullets flattened, units expanded). Chunking and delivery limits are the TTS tool's
-        job."""
-        try:
-            from tools.tts_text_normalize import prepare_spoken_text
-            return prepare_spoken_text(text, max_chars=None)
-        except Exception:
-            # Keep auto-TTS best-effort if the normalizer ever fails.
-            text = re.sub(r'<think[\s>].*?</think>', ' ', text, flags=re.DOTALL)
-            return re.sub(r'[*_`#\[\]()]', '', text).strip()
+        """Select explicit ``::speak{...}`` content; unmarked replies stay silent."""
+        return " ".join(_extract_speak_markers(text)[1])
+
+    @staticmethod
+    def strip_voice_markers_for_display(text: str) -> str:
+        """Hide ``::speak`` and ``::tone`` control lines from visible replies."""
+        return _extract_speak_markers(text)[0]
 
     async def play_tts(self, chat_id: str, audio_path: str, **kwargs) -> SendResult:
         """Play auto-TTS audio; override for invisible playback (Web UI). Default: send_voice."""
@@ -3643,13 +3676,22 @@ class BasePlatformAdapter(ABC):
         try:
             from tools.tts_tool import text_to_speech_tool, check_tts_requirements
             if check_tts_requirements():
-                import json as _json
                 speech_text = self.prepare_tts_text(text_content)
                 if not speech_text:
-                    raise ValueError("Empty text after markdown cleanup")
+                    return paths, requested_path
                 requested_path = build_auto_tts_output_path(self.platform)
-                tts_data = _json.loads(await asyncio.to_thread(
-                    text_to_speech_tool, text=speech_text, output_path=requested_path))
+                tone_knobs = _parse_tone_markers(text_content)
+                tone_path = requested_path + ".tone.json"
+                if tone_knobs:
+                    with open(tone_path, "w", encoding="utf-8") as tone_file:
+                        json.dump(tone_knobs, tone_file)
+                try:
+                    tts_data = json.loads(await asyncio.to_thread(
+                        text_to_speech_tool, text=speech_text, output_path=requested_path))
+                finally:
+                    if tone_knobs:
+                        with contextlib.suppress(OSError):
+                            os.unlink(tone_path)
                 if tts_data.get("success", True):
                     raw_tts_paths = tts_data.get("file_paths") or [tts_data.get("file_path")]
                     paths = [str(path) for path in raw_tts_paths if path and Path(path).exists()]
@@ -3659,26 +3701,24 @@ class BasePlatformAdapter(ABC):
 
     def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
                         text_content: str, media_files: list) -> bool:
-        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts;
+        """Auto-TTS when /voice is enabled, gated by the configured chat state;
         skipped when streaming TTS already delivered audio this turn."""
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
             self._should_auto_tts_for_chat(event.source.chat_id)
-            and event.message_type == MessageType.VOICE and text_content and not media_files
+            and event.message_type in {MessageType.TEXT, MessageType.VOICE}
+            and text_content and not media_files
             and not self._streaming_tts_turn_completed(session_key, generation, event=event))
 
     async def _play_tts_file(
-        self, event: MessageEvent, text_content: str, tts_path: str, first: bool,
+        self, event: MessageEvent, reply_to: Optional[str], tts_path: str, first: bool,
         metadata: Dict[str, Any], record_delivery: Callable) -> bool:
-        """Play one synthesized TTS file. Returns True when the ORIGINAL reply text rode
-        along as a Telegram caption (first file, ≤1024 chars) so the text send is skipped."""
-        caption = None
-        if first and self.platform == Platform.TELEGRAM and text_content and text_content[:1024] == text_content:
-            caption = text_content
+        """Play one synthesized TTS file after its display text."""
         tts_result = await self.play_tts(
-            chat_id=event.source.chat_id, audio_path=tts_path, caption=caption, metadata=metadata)
+            chat_id=event.source.chat_id, audio_path=tts_path, caption=None,
+            reply_to=reply_to, metadata=metadata)
         record_delivery(tts_result)
-        return bool(caption and getattr(tts_result, "success", False))
+        return False
 
     async def _record_delivery_obligation(
         self, event: MessageEvent, session_key: str, text_content: str,
@@ -3836,7 +3876,7 @@ class BasePlatformAdapter(ABC):
 
     async def _send_final_text(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: Dict[str, Any],
-        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> None:
+        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> SendResult:
         """Normal-lane final: the ledger bracket plus the message-id owner's ephemeral delete."""
         result, delivery_adapter = await self.send_final_ledgered(
             event, session_key, text_content, metadata,
@@ -3844,6 +3884,7 @@ class BasePlatformAdapter(ABC):
         record_delivery(result)
         if ephemeral_ttl and ephemeral_ttl > 0 and result.success and result.message_id:
             delivery_adapter._schedule_ephemeral_delete(event.source.chat_id, result.message_id, ephemeral_ttl)
+        return result
 
     async def _notify_turn_error(self, event: MessageEvent, e: BaseException) -> Optional[dict]:
         """Tell the user a turn failed rather than leaving radio silence (last resort:
@@ -4008,18 +4049,25 @@ class BasePlatformAdapter(ABC):
                 extracted = await self._extract_response_content(
                     response, event, session_key, is_ephemeral_response=is_ephemeral_response)
                 text_content, media_files = extracted.text_content, extracted.media_files
+                speech_source = text_content
+                text_content = self.strip_voice_markers_for_display(text_content)
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
-                        event, session_key, interrupt_event, text_content, media_files):
-                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content)
-                # TTS plays before text; generated files are removed afterwards.
-                _tts_caption_delivered = False
+                        event, session_key, interrupt_event, speech_source, media_files):
+                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(speech_source)
+                text_result = None
+                if text_content:
+                    text_result = await self._send_final_text(
+                        event, session_key, text_content, _final_thread_metadata,
+                        is_ephemeral_response, _ephemeral_ttl, _record_delivery)
+                # TTS follows the display text and replies to it when the platform returned an id.
                 for _tts_index, _tts_path in enumerate(_tts_paths):
                     try:
-                        _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
+                        await self._play_tts_file(
+                            event, getattr(text_result, "message_id", None), _tts_path,
+                            _tts_index == 0, _final_thread_metadata,
                             _record_delivery)
                     finally:
                         with contextlib.suppress(OSError):
@@ -4027,13 +4075,9 @@ class BasePlatformAdapter(ABC):
                 if not _tts_paths and _tts_requested_path is not None:
                     with contextlib.suppress(OSError):
                         os.remove(_tts_requested_path)
-                if text_content and not _tts_caption_delivered:
-                    await self._send_final_text(
-                        event, session_key, text_content, _final_thread_metadata,
-                        is_ephemeral_response, _ephemeral_ttl, _record_delivery)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
-                    anything_sent=delivery_attempted or _tts_caption_delivered,
+                    anything_sent=delivery_attempted,
                     record_delivery=_record_delivery)
             processing_ok = delivery_succeeded if delivery_attempted else not bool(response)
             # Clean up the per-turn streaming-TTS flag.

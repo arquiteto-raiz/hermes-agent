@@ -12,6 +12,7 @@ voice bubble). The fix passes an explicit output path from
 
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -20,6 +21,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     BasePlatformAdapter,
     SendResult,
+    _parse_tone_markers,
     build_auto_tts_output_path,
 )
 from gateway.platforms.event import MessageEvent, MessageType
@@ -39,7 +41,7 @@ class _DummyAdapter(BasePlatformAdapter):
         return None
 
     async def send(self, chat_id, content, reply_to=None, metadata=None) -> SendResult:
-        self.sent.append({"chat_id": chat_id, "content": content})
+        self.sent.append({"chat_id": chat_id, "content": content, "reply_to": reply_to})
         return SendResult(success=True, message_id="1")
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
@@ -140,3 +142,63 @@ async def test_base_auto_tts_skips_playback_when_tool_reports_failure():
     adapter.play_tts.assert_not_awaited()
     # Text reply still goes out.
     assert adapter.sent and adapter.sent[0]["content"] == "reply text"
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken", "display"),
+    [
+        ("Details.\n::speak{short close}", "short close", "Details."),
+        ("Details.\n::speak{}", "", "Details."),
+        ("plain reply", "", "plain reply"),
+        ("Details.:: speak{mangled close}", "mangled close", "Details."),
+    ],
+)
+def test_voice_marker_contract(text, spoken, display):
+    assert BasePlatformAdapter.prepare_tts_text(object(), text) == spoken
+    assert BasePlatformAdapter.strip_voice_markers_for_display(text) == display
+
+
+def test_stream_display_strips_voice_markers():
+    from gateway.stream_consumer import GatewayStreamConsumer
+
+    assert GatewayStreamConsumer._clean_for_display(
+        "Details.\n::speak{close}\n::tone{ex=0.5}"
+    ) == "Details."
+
+
+def test_typed_voice_reply_is_text_first_and_uses_tone_sidecar():
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+    adapter._keep_typing = _hold_typing()
+    adapter._should_auto_tts_for_chat = lambda _chat_id: True
+    adapter.play_tts = AsyncMock(return_value=SendResult(success=True, message_id="tts-1"))
+    adapter.set_message_handler(lambda _event: asyncio.sleep(
+        0, result="Details.\n::speak{short close}\n::tone{ex=0.5|cfg=0.8}"
+    ))
+    event = _make_voice_event(Platform.TELEGRAM)
+    event.message_type = MessageType.TEXT
+    requested = []
+
+    def fake_tts(*, text, output_path=None):
+        requested.append(output_path)
+        assert text == "short close"
+        assert json.loads(Path(output_path + ".tone.json").read_text()) == {
+            "exaggeration": 0.5,
+            "cfg_weight": 0.8,
+        }
+        Path(output_path).write_bytes(b"fake audio")
+        return json.dumps({"success": True, "file_path": output_path})
+
+    with patch("tools.tts_tool.check_tts_requirements", return_value=True), patch(
+        "tools.tts_tool.text_to_speech_tool", side_effect=fake_tts
+    ):
+        asyncio.run(adapter._process_message_background(event, build_session_key(event.source)))
+
+    assert adapter.sent == [{"chat_id": "-1001", "content": "Details.", "reply_to": "voice-1"}]
+    adapter.play_tts.assert_awaited_once()
+    assert adapter.play_tts.await_args.kwargs["reply_to"] == "1"
+    assert adapter.play_tts.await_args.kwargs["caption"] is None
+    assert requested and not Path(requested[0] + ".tone.json").exists()
+
+
+def test_tone_marker_parser_drops_unknown_keys():
+    assert _parse_tone_markers("::tone{ex=0.5|unknown=3}") == {"exaggeration": 0.5}

@@ -166,18 +166,16 @@ class TestTelegramAutoTtsCaptionDelivery:
         adapter._keep_typing = self._hold_typing()
         adapter._should_auto_tts_for_chat = lambda _chat_id: True
         adapter.play_tts = AsyncMock(return_value=SendResult(success=True, message_id="tts-1"))
-        # Markdown-heavy reply: over the 1024-char caption limit as written,
-        # but the normalized spoken script (markdown and URLs removed) is far
-        # below it. Caption eligibility must follow the ORIGINAL reply, so the
-        # full formatted text is still delivered as its own message instead of
-        # being swallowed into a lossy caption.
-        long_reply = "\n".join(
+        # The detailed display reply stays separate from its short explicit
+        # spoken line, even when the display text exceeds Telegram's caption limit.
+        display_reply = "\n".join(
             f"- **item {i}** [details](https://example.com/some/very/long/path/{i:04d})"
             for i in range(20)
         )
-        assert len(long_reply) > 1024
-        assert len(adapter.prepare_tts_text(long_reply)) <= 1024
-        adapter.set_message_handler(lambda _event: asyncio.sleep(0, result=long_reply))
+        response = display_reply + "\n::speak{Short spoken summary.}"
+        assert len(display_reply) > 1024
+        assert adapter.prepare_tts_text(response) == "Short spoken summary."
+        adapter.set_message_handler(lambda _event: asyncio.sleep(0, result=response))
 
         tts_path = tmp_path / "reply.ogg"
         tts_path.write_text("audio", encoding="utf-8")
@@ -191,12 +189,12 @@ class TestTelegramAutoTtsCaptionDelivery:
 
         adapter.play_tts.assert_awaited_once()
         assert adapter.play_tts.await_args.kwargs["caption"] is None
+        assert adapter.play_tts.await_args.kwargs["reply_to"] == "1"
         assert adapter.sent == [
             {
                 "chat_id": "-1001",
-                "content": long_reply,
+                "content": display_reply,
                 "reply_to": None,
                 "metadata": {"thread_id": "17585", "notify": True},
             }
         ]
-
