@@ -141,6 +141,85 @@ from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
 logger = logging.getLogger(__name__)
 
 
+_VOICE_STREAM_START_RE = re.compile(
+    r"^[ \t]*::(?:speak|tone)\{|::\s+(?:speak|tone)\{", re.I | re.M
+)
+_VOICE_STREAM_PREFIXES = ("::speak{", "::tone{")
+
+
+class _VoiceControlStreamFilter:
+    """Keep trailing voice-control lines out of append-only API streams."""
+
+    def __init__(self, callback):
+        self._callback = callback
+        self._pending = ""
+        self._suppressing = False
+        self._marker_closed = False
+
+    @staticmethod
+    def _candidate_start(text: str) -> Optional[int]:
+        start = text.rfind("::")
+        if start < 0:
+            return None
+        compact = re.sub(r"\s+", "", text[start:]).casefold()
+        return start if any(prefix.startswith(compact) for prefix in _VOICE_STREAM_PREFIXES) else None
+
+    def __call__(self, delta) -> None:
+        if delta is None:
+            if (self._suppressing and self._marker_closed) or (
+                not self._suppressing and self._candidate_start(self._pending) is None
+            ):
+                self._flush()
+            self._callback(None)
+            return
+        if self._suppressing:
+            self._marker_closed = self._marker_closed or "}" in str(delta)
+            return
+        self._pending += str(delta)
+        match = _VOICE_STREAM_START_RE.search(self._pending)
+        if match:
+            visible = self._pending[:match.start()].rstrip()
+            if visible:
+                self._callback(visible)
+            self._marker_closed = "}" in self._pending[match.end():]
+            self._pending = ""
+            self._suppressing = True
+            return
+        candidate_start = self._candidate_start(self._pending)
+        if candidate_start is not None:
+            before = self._pending[:candidate_start]
+            visible = before.rstrip()
+            if visible:
+                self._callback(visible)
+            self._pending = before[len(visible):] + self._pending[candidate_start:]
+            return
+        hold_from = len(self._pending)
+        while hold_from and self._pending[hold_from - 1].isspace():
+            hold_from -= 1
+        if hold_from and self._pending[hold_from - 1] == ":":
+            hold_from -= 1
+            while hold_from and self._pending[hold_from - 1].isspace():
+                hold_from -= 1
+        if hold_from:
+            self._callback(self._pending[:hold_from])
+            self._pending = self._pending[hold_from:]
+
+    def _flush(self) -> None:
+        if self._pending and not self._suppressing:
+            if self._candidate_start(self._pending) is None:
+                self._callback(self._pending)
+            else:
+                clean = BasePlatformAdapter.strip_voice_markers_for_display(self._pending)
+                if clean:
+                    self._callback(clean)
+        self._pending = ""
+        self._suppressing = False
+        self._marker_closed = False
+
+    def finish(self) -> None:
+        self._flush()
+
+
 def _browser_controller_ws_sender(ws, loop, *, wait_timeout: float = 10.0):
     """Return a loop-aware broker sender for one aiohttp controller socket.
 
@@ -374,7 +453,19 @@ def _project_client_message(message: Dict[str, Any]) -> Dict[str, Any]:
         projected = {k: v for k, v in message.items() if k not in _COMPACTION_INTERNAL_FIELDS}
         projected["content"] = ""
         projected["display_kind"] = "hidden"
-    return projected
+    return _strip_voice_controls_from_message(projected)
+
+
+def _strip_voice_controls_from_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Return an assistant message without display-only voice controls."""
+    if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
+        return message
+    content = BasePlatformAdapter.strip_voice_markers_for_display(message["content"])
+    if content == message["content"]:
+        return message
+    clean = dict(message)
+    clean["content"] = content
+    return clean
 
 
 def _auto_truncate_response_history(
@@ -2749,7 +2840,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if db is None:
             return []
         try:
-            return await asyncio.to_thread(db.get_messages_as_conversation, session_id)
+            messages = await asyncio.to_thread(db.get_messages_as_conversation, session_id)
+            return [_strip_voice_controls_from_message(message) for message in messages]
         except Exception as exc:
             logger.warning("Failed to load session history for %s: %s", session_id, exc)
             return []
@@ -3635,6 +3727,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, agent: Any, result: Any, session_id: Optional[str], *, route, requested_runtime, route_source,
         confirmed_runtime_lock: bool) -> tuple:
         """Attach usage, effective session id, ``_compressed`` and runtime metadata to a finished turn."""
+        if isinstance(result, dict):
+            if isinstance(result.get("final_response"), str):
+                result["final_response"] = self.strip_voice_markers_for_display(
+                    result["final_response"]
+                )
+            if isinstance(result.get("messages"), list):
+                result["messages"] = [
+                    _strip_voice_controls_from_message(message)
+                    if isinstance(message, dict) else message
+                    for message in result["messages"]
+                ]
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}
@@ -3682,6 +3785,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         request_profile = _api_request_profile.get()
         request_browser_control_principal = _api_request_browser_control_principal.get()
         request_browser_control_transport_family = _api_request_browser_control_transport_family.get()
+        conversation_history = [
+            _strip_voice_controls_from_message(message)
+            if isinstance(message, dict) else message
+            for message in conversation_history
+        ]
+        voice_stream = (
+            _VoiceControlStreamFilter(stream_delta_callback) if stream_delta_callback else None
+        )
 
         def _run():
             from gateway.session_context import clear_session_vars
@@ -3696,7 +3807,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 try:
                     agent = self._create_agent(
                         ephemeral_system_prompt=ephemeral_system_prompt, session_id=session_id,
-                        stream_delta_callback=stream_delta_callback, tool_progress_callback=tool_progress_callback,
+                        stream_delta_callback=voice_stream, tool_progress_callback=tool_progress_callback,
                         tool_start_callback=tool_start_callback, tool_complete_callback=tool_complete_callback,
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
@@ -3730,7 +3841,12 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     )
                     if relay_metadata:
                         conversation_kwargs["relay_metadata"] = relay_metadata
-                    result = agent.run_conversation(**conversation_kwargs)
+                    try:
+                        result = agent.run_conversation(**conversation_kwargs)
+                    finally:
+                        if voice_stream:
+                            with suppress(Exception):
+                                voice_stream.finish()
                     return self._finish_turn_result(
                         agent, result, session_id, route=route, requested_runtime=requested_runtime,
                         route_source=route_source, confirmed_runtime_lock=confirmed_runtime_lock)

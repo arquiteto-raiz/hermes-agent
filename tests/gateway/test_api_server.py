@@ -30,6 +30,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
     ResponseStore,
+    _VoiceControlStreamFilter,
     _api_request_profile,
     _IdempotencyCache,
     _derive_chat_session_id,
@@ -419,6 +420,60 @@ def auth_adapter():
 
 
 class TestAgentExecution:
+    def test_stream_hides_split_voice_control_lines(self):
+        def visible(chunks):
+            deltas = []
+            filtered = _VoiceControlStreamFilter(deltas.append)
+            for delta in chunks:
+                filtered(delta)
+            filtered.finish()
+            return "".join(delta for delta in deltas if delta)
+
+        assert visible(
+            ("Done.", "\n\n::sp", "eak{Isto não deve aparecer.}", "\n::tone{ex=0.5}")
+        ) == "Done."
+        assert visible(("Split before the marker.\n:", ":speak{hidden}")) == (
+            "Split before the marker."
+        )
+        assert visible(("Again.:: sp", "eak{hidden}")) == "Again."
+        assert visible(("Still here.::" + " " * 40, "speak{hidden}")) == "Still here."
+        assert visible(("Ordinary text", "\nwith formatting.")) == "Ordinary text\nwith formatting."
+        assert visible(tuple("Prefix :: not a control")) == "Prefix :: not a control"
+        assert visible(tuple(" leading and trailing ")) == " leading and trailing "
+        assert visible(("Before tool.\n::spe", None, "ak{hidden}")) == "Before tool."
+        assert visible(("Before tool.\n::speak{hid", None, "den}")) == "Before tool."
+        assert visible(("Before tool.\n::speak{hidden}", None, "After tool.")) == (
+            "Before tool.After tool."
+        )
+        assert visible(("Prefix ::", None, " ordinary")) == "Prefix :: ordinary"
+
+    @pytest.mark.asyncio
+    async def test_run_agent_hides_voice_control_markers(self, adapter):
+        mock_agent = MagicMock()
+        mock_agent.run_conversation.return_value = {
+            "final_response": "Done.\n\n::speak{Isto não deve aparecer.}\n::tone{ex=0.5}",
+            "messages": [
+                {"role": "assistant", "content": "Done.\n\n::speak{Isto não deve aparecer.}"}
+            ],
+        }
+
+        with patch.object(adapter, "_create_agent", return_value=mock_agent):
+            result, _usage = await adapter._run_agent(
+                user_message="continue",
+                conversation_history=[
+                    {"role": "assistant", "content": "Old.\n\n::speak{Resposta antiga.}"}
+                ],
+            )
+
+        assert result["final_response"] == "Done."
+        assert result["messages"][0]["content"] == "Done."
+        assert mock_agent.run_conversation.call_args.kwargs["conversation_history"] == [
+            {"role": "assistant", "content": "Old."}
+        ]
+        assert adapter._message_response(
+            {"role": "assistant", "content": "Stored.\n\n::speak{Resposta antiga.}"}
+        )["content"] == "Stored."
+
     @pytest.mark.asyncio
     async def test_run_agent_uses_session_id_as_task_id(self, adapter):
         mock_agent = MagicMock()
