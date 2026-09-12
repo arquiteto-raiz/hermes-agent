@@ -31,6 +31,7 @@ import pytest
 from gateway import delivery_ledger as dl
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.platforms.event import MessageEvent
 
 SESSION_KEY = "agent:main:telegram:dm:5230977008"
 TOPIC_SESSION_KEY = "agent:main:telegram:group:-1001:topic:7"
@@ -119,6 +120,49 @@ async def test_a_delivered_queued_final_is_recorded_and_marked_delivered():
     assert rows[0]["content"] == TEXT
     assert (rows[0]["platform"], rows[0]["chat_id"]) == ("telegram", CHAT)
     adapter.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_queued_final_never_displays_voice_control_marker():
+    adapter = _telegram_adapter()
+
+    await _deliver(
+        adapter,
+        text="Everything is frozen.\n::speak{Tá tudo fechado.}",
+    )
+
+    adapter.send.assert_awaited_once()
+    assert adapter.send.await_args.kwargs["content"] == "Everything is frozen."
+
+
+@pytest.mark.asyncio
+async def test_queued_first_reply_keeps_its_spoken_close():
+    from gateway.run import GatewayRunner
+
+    runner = _runner()
+    runner._should_send_voice_reply = MagicMock(return_value=True)
+    runner._send_voice_reply = AsyncMock()
+    event = MessageEvent(
+        text="Please send the report when everything is ready.",
+        source=_source(),
+        raw_message=SimpleNamespace(guild_id=42),
+    )
+
+    await GatewayRunner._deliver_queued_first_response(
+        runner,
+        "The report is complete.\n::speak{Everything is ready now.}",
+        source=event.source,
+        adapter=_telegram_adapter(),
+        text_already_delivered=True,
+        deliver_media=True,
+        voice_event=event,
+        agent_messages=[],
+    )
+
+    runner._send_voice_reply.assert_awaited_once_with(
+        event, "The report is complete.\n::speak{Everything is ready now.}"
+    )
+    assert runner._send_voice_reply.await_args.args[0].raw_message.guild_id == 42
 
 
 @pytest.mark.asyncio
@@ -212,7 +256,9 @@ def _chain_runner_and_ctx(followup_return):
         _interrupt_depth=0, history=[], _status_thread_metadata={"thread_id": "7"},
         context_prompt=None, result_holder=[None])
     pending_event = SimpleNamespace(
-        source=topic, message_id="6002", channel_prompt=None, message_type=None)
+        text="Please continue when the report is ready.", source=topic, message_id="6002",
+        channel_prompt=None, message_type=None, raw_message=SimpleNamespace(guild_id=42),
+    )
     return GatewayRunner, runner, turn_ctx, pending_event
 
 
@@ -241,13 +287,15 @@ async def test_a_chained_queued_turn_carries_its_own_inbound_id():
     pending_event = SimpleNamespace(
         source=topic, message_id="6002", channel_prompt=None, message_type=None)
 
-    await GatewayRunner._run_agent_queued_followup(
+    merged = await GatewayRunner._run_agent_queued_followup(
         runner, turn_ctx, adapter=None, pending="hi again", pending_event=pending_event,
         response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
 
     runner._run_agent.assert_awaited_once()
     assert runner._run_agent.await_args.kwargs["inbound_message_id"] == "6002"
     assert runner._run_agent.await_args.kwargs["event_message_id"] is None
+    assert runner._run_agent.await_args.kwargs["voice_event"] is pending_event
+    assert merged["_queued_terminal_voice_event"] is pending_event
 
 
 # ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ class _DummyAdapter(BasePlatformAdapter):
 
 def _make_voice_event(platform: Platform) -> MessageEvent:
     return MessageEvent(
-        text="hello",
+        text="Please send the final report when everything is ready.",
         message_type=MessageType.VOICE,
         source=SessionSource(
             platform=platform,
@@ -147,15 +147,92 @@ async def test_base_auto_tts_skips_playback_when_tool_reports_failure():
 @pytest.mark.parametrize(
     ("text", "spoken", "display"),
     [
-        ("Details.\n::speak{short close}", "short close", "Details."),
+        (
+            "Details.\n::speak{Short spoken line.}",
+            "Short spoken line.",
+            "Details.",
+        ),
+        (
+            "Everything is frozen and the report is complete.\n::speak{Tá tudo fechado.}",
+            "",
+            "Everything is frozen and the report is complete.",
+        ),
+        (
+            "The final check passed and the report is complete.\n"
+            "::speak{Everything passed. The result is ready.}",
+            "Everything passed. The result is ready.",
+            "The final check passed and the report is complete.",
+        ),
+        (
+            "O relatório está completo e a última checagem passou.\n"
+            "::speak{Tá tudo certo. A verificação terminou.}",
+            "Tá tudo certo. A verificação terminou.",
+            "O relatório está completo e a última checagem passou.",
+        ),
+        (
+            "Il rapporto è completo e l'ultimo controllo è passato.\n"
+            "::speak{Tutto a posto. La verifica è finita.}",
+            "Tutto a posto. La verifica è finita.",
+            "Il rapporto è completo e l'ultimo controllo è passato.",
+        ),
+        (
+            "The final check passed and the report is complete.\n"
+            "::speak{The final check passed and the report is complete.}",
+            "",
+            "The final check passed and the report is complete.",
+        ),
+        ("::speak{Voice only.}", "Voice only.", ""),
         ("Details.\n::speak{}", "", "Details."),
         ("plain reply", "", "plain reply"),
-        ("Details.:: speak{mangled close}", "mangled close", "Details."),
+        (
+            "Details.:: speak{Mangled close.}",
+            "Mangled close.",
+            "Details.",
+        ),
     ],
 )
 def test_voice_marker_contract(text, spoken, display):
     assert BasePlatformAdapter.prepare_tts_text(object(), text) == spoken
     assert BasePlatformAdapter.strip_voice_markers_for_display(text) == display
+
+
+@pytest.mark.parametrize("user_text", ["Yep.", "Go ahead."])
+@pytest.mark.parametrize("spoken", ["Tá tudo fechado.", "Tudo certo.", "Pronto."])
+def test_ambiguous_user_language_fails_closed_instead_of_speaking_portuguese(
+    user_text, spoken,
+):
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+
+    assert adapter.prepare_tts_text(
+        f"Done.\n::speak{{{spoken}}}", language_reference=user_text,
+    ) == ""
+
+
+def test_ambiguous_user_language_never_defers_to_model_authored_portuguese():
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+
+    assert adapter.prepare_tts_text(
+        "Tudo está pronto.\n::speak{Tá tudo certo. A verificação terminou.}",
+        language_reference="Yep.",
+    ) == ""
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        "::speak{Everything is ready now.}\n"
+        "::speak{All checks passed and the result is ready.}",
+        "::speak{Everything is ready now.}\n::speak{}",
+        "::speak{}\n::speak{Everything is ready now.}",
+    ],
+)
+def test_multiple_spoken_closes_fail_closed(markers):
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+
+    assert adapter.prepare_tts_text(
+        f"The report is complete.\n{markers}",
+        language_reference="Please check the report and tell me when it is ready.",
+    ) == ""
 
 
 def test_stream_display_strips_voice_markers():
@@ -166,13 +243,35 @@ def test_stream_display_strips_voice_markers():
     ) == "Details."
 
 
+@pytest.mark.parametrize(
+    ("partial", "visible"),
+    [
+        ("::", "Details."),
+        ("::spe", "Details."),
+        ("::speak{Português", "Details."),
+        ("Details. ::", "Details."),
+        ("Details. ::speak{Português", "Details."),
+        ("Details. ::speak{hidden}", "Details."),
+    ],
+)
+def test_stream_display_withholds_trailing_voice_control(partial, visible):
+    from gateway.stream_consumer import GatewayStreamConsumer
+
+    text = partial if partial.startswith("Details.") else f"Details.\n{partial}"
+    assert GatewayStreamConsumer._clean_for_display(text) == visible
+
+
 def test_typed_voice_reply_is_text_first_and_uses_tone_sidecar():
     adapter = _DummyAdapter(Platform.TELEGRAM)
     adapter._keep_typing = _hold_typing()
     adapter._should_auto_tts_for_chat = lambda _chat_id: True
     adapter.play_tts = AsyncMock(return_value=SendResult(success=True, message_id="tts-1"))
     adapter.set_message_handler(lambda _event: asyncio.sleep(
-        0, result="Details.\n::speak{short close}\n::tone{ex=0.5|cfg=0.8}"
+        0, result=(
+            "The final report is complete.\n"
+            "::speak{Everything is ready now.}\n"
+            "::tone{ex=0.5|cfg=0.8}"
+        )
     ))
     event = _make_voice_event(Platform.TELEGRAM)
     event.message_type = MessageType.TEXT
@@ -180,7 +279,7 @@ def test_typed_voice_reply_is_text_first_and_uses_tone_sidecar():
 
     def fake_tts(*, text, output_path=None):
         requested.append(output_path)
-        assert text == "short close"
+        assert text == "Everything is ready now."
         assert json.loads(Path(output_path + ".tone.json").read_text()) == {
             "exaggeration": 0.5,
             "cfg_weight": 0.8,
@@ -193,11 +292,52 @@ def test_typed_voice_reply_is_text_first_and_uses_tone_sidecar():
     ):
         asyncio.run(adapter._process_message_background(event, build_session_key(event.source)))
 
-    assert adapter.sent == [{"chat_id": "-1001", "content": "Details.", "reply_to": "voice-1"}]
+    assert adapter.sent == [{
+        "chat_id": "-1001",
+        "content": "The final report is complete.",
+        "reply_to": "voice-1",
+    }]
     adapter.play_tts.assert_awaited_once()
     assert adapter.play_tts.await_args.kwargs["reply_to"] == "1"
     assert adapter.play_tts.await_args.kwargs["caption"] is None
     assert requested and not Path(requested[0] + ".tone.json").exists()
+
+
+def test_auto_tts_uses_user_text_captured_before_prompt_augmentation():
+    adapter = _DummyAdapter(Platform.TELEGRAM)
+    adapter._keep_typing = _hold_typing()
+    adapter._should_auto_tts_for_chat = lambda _chat_id: True
+    adapter.play_tts = AsyncMock(return_value=SendResult(success=True, message_id="tts-1"))
+    event = MessageEvent(
+        text="Você pode verificar o relatório e me dizer quando está pronto?",
+        message_type=MessageType.TEXT,
+        source=SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type="group"),
+        message_id="voice-2",
+    )
+
+    async def handler(mutated_event):
+        mutated_event.text = (
+            "[IMPORTANT ENGLISH SKILL INSTRUCTIONS WITH THE FINAL CHECK AND REPORT]\n\n"
+            + mutated_event.text
+        )
+        return (
+            "O relatório está completo e a última checagem passou.\n"
+            "::speak{Tá tudo certo. A verificação terminou.}"
+        )
+
+    adapter.set_message_handler(handler)
+
+    def fake_tts(*, text, output_path=None):
+        assert text == "Tá tudo certo. A verificação terminou."
+        Path(output_path).write_bytes(b"fake audio")
+        return json.dumps({"success": True, "file_path": output_path})
+
+    with patch("tools.tts_tool.check_tts_requirements", return_value=True), patch(
+        "tools.tts_tool.text_to_speech_tool", side_effect=fake_tts,
+    ):
+        asyncio.run(adapter._process_message_background(event, build_session_key(event.source)))
+
+    adapter.play_tts.assert_awaited_once()
 
 
 def test_tone_marker_parser_drops_unknown_keys():

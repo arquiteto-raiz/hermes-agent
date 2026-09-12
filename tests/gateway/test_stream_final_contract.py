@@ -223,6 +223,30 @@ class TestFinalAdoptionGuards:
 
 class TestQueuedLaneReconcile:
     @pytest.mark.asyncio
+    async def test_reconcile_edit_never_displays_voice_control_marker(self):
+        from gateway.run import GatewayRunner
+
+        runner = object.__new__(GatewayRunner)
+        adapter = _make_draft_adapter()
+        response = {}
+        stream = SimpleNamespace(adapter=adapter, message_id="sealed_ts_9")
+
+        await GatewayRunner._run_agent_edit_streamed_message(
+            runner,
+            stream,
+            SimpleNamespace(chat_id="D1"),
+            response,
+            "Everything is ready.\n::speak{All checks passed and the result is ready.}",
+            _sk="session",
+            ok=("edited %s", "session"),
+            fail_result="failed %s: %s",
+            fail_exc="failed %s: %s",
+        )
+
+        assert adapter.edit_calls[-1]["content"] == "Everything is ready."
+        assert response["already_sent"] is True
+
+    @pytest.mark.asyncio
     async def test_queued_first_response_edits_in_place(self):
         from gateway.run import GatewayRunner
 

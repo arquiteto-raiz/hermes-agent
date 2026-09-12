@@ -2025,8 +2025,16 @@ class GatewayTurnMixin:
                 persist_user_display_kind=prepared.persist_user_display_kind,
                 persist_user_display_metadata={"gateway_input_owner": prepared.persistence_owner},
                 message_type=event.message_type,
+                voice_event=event,
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
+
+            # A queued chain's terminal reply belongs to its latest user event. Remove the
+            # process-local carrier before hooks/persistence see the otherwise ordinary result.
+            _terminal_voice_event = (
+                agent_result.pop("_queued_terminal_voice_event", None)
+                if isinstance(agent_result, dict) else None
+            )
 
             # A queued (/queue) chain answered the LAST message of the chain, so the outer final
             # send (bracketed by the adapter against this event) must be ledgered under that
@@ -2069,6 +2077,13 @@ class GatewayTurnMixin:
                 hidden_reasoning_incomplete=hidden_reasoning_incomplete,
                 is_context_overflow_failure=is_context_overflow_failure,
             )
+            if _terminal_voice_event is not None:
+                event._voice_language_reference = getattr(
+                    _terminal_voice_event, "_voice_language_reference",
+                    getattr(_terminal_voice_event, "text", ""),
+                )
+                event.message_type = getattr(_terminal_voice_event, "message_type", event.message_type)
+                event.raw_message = getattr(_terminal_voice_event, "raw_message", event.raw_message)
             return await self._hmwa_deliver_turn_response(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
@@ -2467,9 +2482,8 @@ class GatewayTurnMixin:
         """Platform stream consumer for the proxy path when streaming is enabled, else ``None``."""
         from gateway.run import _load_gateway_config, _platform_config_key
         _scfg = getattr(getattr(self, "config", None), "streaming", None)
-        # #60671 — streaming TTS consumer is created on the outer event-loop thread before run_sync
-        # launches.  run_sync only reads it via ``streaming_tts_consumer_holder[0]`` for delta callback
-        # wiring.
+        # Keep the dormant raw-delta TTS holder in the proxy context; ordinary gateway turns leave
+        # it empty because finalized ``::speak`` text is the only speech authority.
         if _scfg is None:
             from gateway.config import StreamingConfig
             _scfg = StreamingConfig()
@@ -2950,10 +2964,10 @@ class GatewayTurnMixin:
         self, source: SessionSource, message_type: Optional[str],
         _status_thread_metadata: Optional[Dict[str, Any]], streaming_tts_consumer_holder: list,
     ) -> None:
-        """Start the streaming-TTS consumer for a voice-input turn on an auto-TTS chat.
+        """Legacy initializer for an explicit raw-delta streaming-TTS consumer.
 
-        Created on the gateway loop thread (not run_sync's executor); an inactive consumer leaves
-        the holder None so the whole-file fallback path runs."""
+        Ordinary gateway turns intentionally do not call this while finalized ``::speak`` text
+        owns speech. Explicit callers must run it on the gateway loop thread."""
         # Skip when streaming TTS already delivered audio for this turn (#60671).
         # This avoids a cross-scope NameError: the outer interrupt / finalisation paths reference the
         # consumer via ``streaming_tts_consumer_holder[0]``. Gates: voice input, auto-TTS enabled for this
@@ -3458,6 +3472,8 @@ class GatewayTurnMixin:
                     # The text send records a delivery-ledger obligation under this key, keyed on
                     # the raw inbound id (the anchor above is only the reply target).
                     session_key=session_key, inbound_message_id=turn_ctx.inbound_message_id,
+                    voice_event=turn_ctx.voice_event,
+                    agent_messages=_delivery_result.get("messages") or [],
                 )
             except Exception as e:
                 logger.warning("Failed to send first response before queued message: %s", e)
@@ -3509,6 +3525,8 @@ class GatewayTurnMixin:
 
         updated_history = result.get("messages", history)
         next_source, next_message, next_session_key = source, pending, session_key
+        next_voice_event = pending_event or MessageEvent(text=pending or "", source=source)
+        next_voice_event._voice_language_reference = pending or getattr(next_voice_event, "text", "") or ""
         # message_type is carried into the recursive call so queued voice turns can stream TTS.
         next_message_id = next_channel_prompt = next_message_type = None
         # The raw inbound id keys the delivery-ledger obligation for the follow-up's own final send,
@@ -3577,6 +3595,7 @@ class GatewayTurnMixin:
             run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
             event_message_id=next_message_id, inbound_message_id=next_inbound_id,
             channel_prompt=next_channel_prompt, message_type=next_message_type,
+            voice_event=next_voice_event,
         )
         merged = _preserve_queued_followup_history_offset(result, followup_result)
         # The TERMINAL turn of the chain owns the ledger identity for the outer final send, which
@@ -3587,6 +3606,8 @@ class GatewayTurnMixin:
         # so only fill the key while it is still absent: the innermost turn wins.
         if isinstance(merged, dict) and "queued_terminal_inbound_id" not in merged:
             merged = {**merged, "queued_terminal_inbound_id": next_inbound_id}
+        if isinstance(merged, dict) and "_queued_terminal_voice_event" not in merged:
+            merged = {**merged, "_queued_terminal_voice_event": next_voice_event}
         return merged
 
     async def _run_agent_cleanup_turn_tasks(
@@ -3640,6 +3661,7 @@ class GatewayTurnMixin:
         """Edit the stream consumer's message in place with ``content``; on success mark
         ``response["already_sent"]`` and log ``ok``. ``fail_result`` (None = trust the call) logs a
         returned failure as ``(session, error)``; ``fail_exc`` logs an exception as ``(session, exc)``."""
+        content = BasePlatformAdapter.strip_voice_markers_for_display(content)
         try:
             _res = await _sc.adapter.edit_message(
                 chat_id=source.chat_id, message_id=_sc.message_id, content=content, finalize=True,
@@ -3874,6 +3896,7 @@ class GatewayTurnMixin:
         persist_user_message: Optional[Any] = None, persist_user_timestamp: Optional[float] = None,
         persist_user_display_kind: Optional[str] = None, message_type: Optional[str] = None,
         persist_user_display_metadata: Optional[dict] = None,
+        voice_event: Optional[MessageEvent] = None,
     ) -> Dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -3898,13 +3921,12 @@ class GatewayTurnMixin:
             persist_user_timestamp=persist_user_timestamp,
             persist_user_display_kind=persist_user_display_kind,
             persist_user_display_metadata=persist_user_display_metadata,
+            voice_event=voice_event,
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
-        self._run_agent_start_streaming_tts(
-            source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
-        )
+        # Raw deltas are not speech-authoritative: final ``::speak`` selection owns TTS.
 
         # Progress sender drains BOTH tool-progress lines and thinking bubbles (needs_progress_queue).
         spawn = asyncio.create_task

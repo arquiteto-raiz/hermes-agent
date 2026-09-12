@@ -193,15 +193,8 @@ class TestAutoVoiceReply:
     """Test the real _should_send_voice_reply method on GatewayRunner.
 
     The gateway has two TTS paths:
-      1. base adapter auto-TTS: fires for voice input in _process_message_background
-      2. gateway _send_voice_reply: fires based on voice_mode setting
-
-    To prevent double audio, _send_voice_reply is skipped when voice input
-    already triggered base adapter auto-TTS.
-
-    For Discord voice channels, the base adapter now routes play_tts directly
-    into VC playback, so the runner should still skip voice-input follow-ups to
-    avoid double playback.
+      1. base adapter auto-TTS owns non-streamed replies
+      2. gateway _send_voice_reply owns replies already delivered by text streaming
     """
 
     @pytest.fixture
@@ -229,44 +222,18 @@ class TestAutoVoiceReply:
             event, response, agent_messages or []
         )
 
-    # -- Full platform x input x mode matrix --------------------------------
-    #
-    # Legend:
-    #   base = base adapter auto-TTS (play_tts)
-    #   runner = gateway _send_voice_reply
-    #
-    # | Platform      | Input | Mode       | base | runner | Expected     |
-    # |---------------|-------|------------|------|--------|--------------|
-    # | Telegram      | voice | off        | yes  | skip   | 1 audio      |
-    # | Telegram      | voice | voice_only | yes  | skip*  | 1 audio      |
-    # | Telegram      | voice | all        | yes  | skip*  | 1 audio      |
-    # | Telegram      | text  | off        | skip | skip   | 0 audio      |
-    # | Telegram      | text  | voice_only | skip | skip   | 0 audio      |
-    # | Telegram      | text  | all        | skip | yes    | 1 audio      |
-    # | Discord text  | voice | all        | yes  | skip*  | 1 audio      |
-    # | Discord text  | text  | all        | skip | yes    | 1 audio      |
-    # | Discord VC    | voice | all        | skip†| yes    | 1 audio (VC) |
-    # | Web UI        | voice | off        | yes  | skip   | 1 audio      |
-    # | Web UI        | voice | all        | yes  | skip*  | 1 audio      |
-    # | Web UI        | text  | all        | skip | yes    | 1 audio      |
-    # | Slack         | voice | all        | yes  | skip*  | 1 audio      |
-    # | Slack         | text  | all        | skip | yes    | 1 audio      |
-    #
-    # * skip_double: voice input → base already handles
-    # † Discord play_tts override skips when in VC
-
-    # -- Telegram/Slack/Web: voice input, base handles ---------------------
+    # -- Non-streamed replies: base handles --------------------------------
 
     def test_voice_input_voice_only_skipped(self, runner):
         """voice_only + voice input: base auto-TTS handles it, runner skips."""
         assert self._call(runner, "voice_only", MessageType.VOICE) is False
 
 
-    # -- Text input: only runner handles -----------------------------------
+    # -- Text input: base adapter handles ----------------------------------
 
-    def test_text_input_all_mode_runner_fires(self, runner):
-        """all + text input: only runner fires (base auto-TTS only for voice)."""
-        assert self._call(runner, "all", MessageType.TEXT) is True
+    def test_text_input_all_mode_runner_skips(self, runner):
+        """all + text input: base adapter owns the non-streamed response."""
+        assert self._call(runner, "all", MessageType.TEXT) is False
 
 
     # -- Mode off: nothing fires -------------------------------------------
@@ -303,6 +270,7 @@ class TestSendVoiceReply:
         mock_adapter = AsyncMock()
         mock_adapter.send_voice = AsyncMock()
         event = _make_event()
+        event.text = "Please send the final report when everything is ready."
         event.source.platform = Platform.TELEGRAM
         runner.adapters[event.source.platform] = mock_adapter
 
@@ -313,7 +281,10 @@ class TestSendVoiceReply:
              patch("os.path.isfile", return_value=True), \
              patch("os.unlink"), \
              patch("os.makedirs"):
-            await runner._send_voice_reply(event, "Hello world")
+            await runner._send_voice_reply(
+                event,
+                "The final report is complete.\n::speak{Everything is ready now.}",
+            )
 
         mock_adapter.send_voice.assert_called_once()
         assert mock_tts.call_args.kwargs["output_path"].endswith(".ogg")
@@ -328,6 +299,7 @@ class TestSendVoiceReply:
         mock_adapter = AsyncMock()
         mock_adapter.send_voice = AsyncMock()
         event = _make_event()
+        event.text = "Please send the final report when everything is ready."
         event.source.platform = Platform.TELEGRAM
         event.source.chat_type = "dm"
         event.source.thread_id = "20197"
@@ -341,7 +313,10 @@ class TestSendVoiceReply:
              patch("os.path.isfile", return_value=True), \
              patch("os.unlink"), \
              patch("os.makedirs"):
-            await runner._send_voice_reply(event, "Hello world")
+            await runner._send_voice_reply(
+                event,
+                "The final report is complete.\n::speak{Everything is ready now.}",
+            )
 
         mock_adapter.send_voice.assert_called_once()
         call_kwargs = mock_adapter.send_voice.call_args.kwargs
@@ -1769,7 +1744,7 @@ class TestVoiceTTSPlayback:
             event, response, agent_msgs or [], already_sent=already_sent,
         )
 
-    # -- Streaming OFF (existing behavior, must not change) --
+    # -- Streaming OFF: base owns the response body --
 
     def test_voice_input_runner_skips(self):
         """Streaming OFF + voice input: runner skips — base adapter handles."""
@@ -1777,11 +1752,11 @@ class TestVoiceTTSPlayback:
         runner = self._make_runner()
         assert self._call_should_reply(runner, "all", MessageType.VOICE, already_sent=False) is False
 
-    def test_text_input_voice_all_runner_fires(self):
-        """Streaming OFF + text input + voice_mode=all: runner generates TTS."""
+    def test_text_input_voice_all_runner_skips(self):
+        """Streaming OFF + text input: base adapter generates TTS."""
         from gateway.platforms.event import MessageType
         runner = self._make_runner()
-        assert self._call_should_reply(runner, "all", MessageType.TEXT, already_sent=False) is True
+        assert self._call_should_reply(runner, "all", MessageType.TEXT, already_sent=False) is False
 
 
     def test_error_response_no_tts(self):

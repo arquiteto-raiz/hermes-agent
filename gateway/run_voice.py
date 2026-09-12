@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import Dict, List, Optional
 
 from gateway.config import Platform
-from gateway.platforms.base import build_auto_tts_output_path
+from gateway.platforms.base import _select_speak_text, build_auto_tts_output_path
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 
@@ -280,9 +280,8 @@ class GatewayVoiceMixin:
     def _should_send_voice_reply(
         self, event: MessageEvent, response: str, agent_messages: list, already_sent: bool = False
     ) -> bool:
-        """False when voice_mode is off for this chat, the response is empty/an error, the agent
-        already called text_to_speech this turn, or voice input + base adapter auto-TTS handled it
-        — UNLESS streaming consumed the response (already_sent): then the runner must do it."""
+        """False when voice mode is off, the response is unusable, the agent already called TTS,
+        or the base adapter still owns the non-streamed response body."""
         if not response or response.startswith("Error:"):
             return False
         chat_id = event.source.chat_id
@@ -307,22 +306,24 @@ class GatewayVoiceMixin:
                for msg in agent_messages[start:] if msg.get("role") == "assistant"
                for tc in (msg.get("tool_calls") or [])):
             return False
-        # Dedup: base adapter auto-TTS already handles voice input (play_tts plays in VC when
-        # connected) — unless streaming consumed the text (already_sent): then the runner must.
-        return not (is_voice_input and not already_sent)
+        # The base adapter owns every non-streamed reply. The runner only fills the streamed path,
+        # where the base post-handler receives no response body.
+        return already_sent
 
     def _should_echo_stt_transcripts(self) -> bool:
         return bool(getattr(self.config, "stt_echo_transcripts", True))
 
     async def _send_voice_reply(self, event: MessageEvent, text: str) -> None:
-        """Generate TTS audio and send as a voice message before the text reply. The TTS tool
+        """Generate TTS audio from the marked, language-matched spoken close. The TTS tool
         may return one combined file or several separately valid ones (combination unavailable /
         over a platform limit); legacy single-file results keep working."""
         audio_path, actual_paths = None, []
         try:
             from tools.tts_text_normalize import _strip_markdown_for_tts
             from tools.tts_tool import text_to_speech_tool
-            tts_text = _strip_markdown_for_tts(text)
+            tts_text = _strip_markdown_for_tts(_select_speak_text(
+                text, getattr(event, "_voice_language_reference", event.text),
+            ))
             if not tts_text:
                 return
             # Platforms whose native voice bubbles require Ogg/Opus (OPUS_VOICE_PLATFORMS) get an

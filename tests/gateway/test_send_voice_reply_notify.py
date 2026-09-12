@@ -30,7 +30,7 @@ def _make_event(thread_id=None):
         thread_id=thread_id,
     )
     return MessageEvent(
-        text="hi",
+        text="Please send the final status when everything is ready.",
         message_type=MessageType.TEXT,
         source=source,
         message_id="m1",
@@ -82,7 +82,10 @@ async def test_voice_reply_marks_existing_thread_metadata_without_mutation(monke
     assert source_meta_snapshot is not None
     snapshot_copy = dict(source_meta_snapshot)
 
-    await runner._send_voice_reply(event, "Hello there.")
+    await runner._send_voice_reply(
+        event,
+        "The final status is complete.\n::speak{Everything is ready now.}",
+    )
 
     send_voice.assert_awaited_once()
     kwargs = send_voice.await_args.kwargs

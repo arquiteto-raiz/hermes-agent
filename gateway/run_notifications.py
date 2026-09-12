@@ -327,6 +327,7 @@ class GatewayNotificationsMixin:
         metadata: Optional[Dict[str, Any]] = None, event_message_id: Optional[str] = None,
         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
         session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+        voice_event: Optional[MessageEvent] = None, agent_messages: Optional[list] = None,
     ) -> None:
         """Deliver a queued response using the normal text+attachment split.
 
@@ -335,6 +336,12 @@ class GatewayNotificationsMixin:
         ``event_message_id`` reply anchor); see ``_send_queued_final_text``. Without a key the send
         stays unledgered."""
         from gateway.run import _strip_response_attachments_for_direct_send
+        # The base post-handler only receives the terminal queued reply. This lane therefore owns
+        # the first reply's voice send, whether its text was streamed or sent below.
+        if deliver_media and voice_event and self._should_send_voice_reply(
+            voice_event, response, agent_messages or [], already_sent=True,
+        ):
+            await self._send_voice_reply(voice_event, response)
         if not text_already_delivered:
             text_content = _strip_response_attachments_for_direct_send(response, adapter)
             if text_content:

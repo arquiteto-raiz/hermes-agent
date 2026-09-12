@@ -2,10 +2,11 @@
 
 Hermes can stream TTS audio as it arrives from the provider, instead of waiting
 for the full audio before playing. This is used by voice mode (CLI/TUI live
-conversation), the dashboard speak-stream WebSocket, and — via the gateway
-`StreamingTTSConsumer` — any platform adapter that opts into streaming audio.
-Voice replies start speaking after the first clause instead of after full
-generation + synthesis.
+conversation) and the dashboard speak-stream WebSocket.
+
+Gateway chat replies do not feed raw model deltas to TTS. They wait for the
+final response and speak only its validated `::speak{...}` close, so draft text
+cannot bypass the two-text and language contract.
 
 ## Architecture
 
@@ -77,17 +78,17 @@ The ABC enforces the contract; the registry makes the provider discoverable;
 the dispatcher (`stream_tts_to_speaker`) and the gateway consumer handle the
 sentence buffer, stop events, and audio sink for free.
 
-## Gateway streaming (platform adapters)
+## Gateway streaming seam (dormant for ordinary turns)
 
-`gateway/streaming_tts_consumer.py` bridges agent deltas to an adapter's
-streaming-audio seam. Adapters opt in by overriding, on
+`gateway/streaming_tts_consumer.py` can bridge agent deltas to an adapter's
+streaming-audio seam, but `GatewayRunner` does not start it for ordinary turns
+while final `::speak` selection owns speech. Adapters expose the seam by overriding, on
 `BasePlatformAdapter`:
 
 - `supports_streaming_tts(chat_id, audio_format) -> bool`
 - `begin_streaming_tts / write_streaming_tts / finish_streaming_tts /
   abort_streaming_tts`
 
-All default to unsupported/no-op, so existing adapters are untouched. When a
-turn's streaming audio completes, the whole-file auto-TTS reply for that turn
-is suppressed (no double playback); when streaming fails before any audio was
-audible, the gateway falls back to the legacy whole-file voice reply.
+All default to unsupported/no-op. The completion and whole-file suppression
+plumbing remains for explicit consumers, but normal gateway voice replies use
+the finalized marker path.

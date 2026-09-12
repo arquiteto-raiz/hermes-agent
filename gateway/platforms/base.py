@@ -31,6 +31,28 @@ _TONE_MANGLED_RE = re.compile(r'::\s+tone\{([^{}]*)\}', flags=re.I)
 _TONE_KV_RE = re.compile(r'([A-Za-z_]+)\s*=\s*([-+]?\d*\.?\d+)')
 _TONE_ALIAS = {'ex': 'exaggeration', 'cfg': 'cfg_weight', 'temp': 'temperature'}
 _TONE_KNOWN = {'exaggeration', 'cfg_weight', 'temperature', 'repetition_penalty', 'min_p', 'top_p'}
+_VOICE_CONTROL_PREFIXES = ('::speak{', '::tone{')
+_VOICE_LANGUAGE_HINTS = {
+    'en': frozenset(
+        'all already and are because been both but can check checked complete completed could did '
+        'does done every everything for from had has have here how into is it just more must need '
+        'needs not now only our passed ready result should still than that the their them then there '
+        'these they this those was we were what when where which while who why will with would you your'.split()
+    ),
+    'pt': frozenset(
+        'agora ainda aqui assim checagem coisas completo concluído daí das dele dela depois duas '
+        'então essa essas esse esses está estão eu faltam fechado ficou gente isso isto já mais mas '
+        'mesma mesmo minha meu não nosso nossa onde orçamento os para pela pelo por porque pra pro '
+        'passou pronto qual que quem relatório só também tá tem tenho terminou tudo última '
+        'verificação você vocês quiser certo'.split()
+    ),
+    'it': frozenset(
+        'adesso ancora anche abbiamo allora che cosa cose come con controllo dal dalla dalle dei del '
+        'della delle degli dopo dove due è essere finita gli hanno ho il io la le lei loro ma mio '
+        'mia nel nella nelle noi non ora perché per più può quale quello questa questo rapporto sei '
+        'senza sono sua sue suoi sul sulla tra tutto ultimo verifica voi passato pronto'.split()
+    ),
+}
 
 
 def _extract_speak_markers(text: str) -> tuple[str, list[str]]:
@@ -43,7 +65,60 @@ def _extract_speak_markers(text: str) -> tuple[str, list[str]]:
     clean = _SPEAK_MANGLED_RE.sub('', clean)
     clean = _TONE_MARKER_RE.sub('', clean)
     clean = _TONE_MANGLED_RE.sub('', clean)
-    return re.sub(r'\n{3,}', '\n\n', clean).strip(), spoken
+    head, line_separator, tail = clean.rpartition('\n')
+    visible_tail, marker_separator, marker_tail = tail.rpartition('::')
+    compact_marker = re.sub(r'\s+', '', marker_separator + marker_tail).casefold()
+    if compact_marker and any(
+        marker.startswith(compact_marker) or compact_marker.startswith(marker)
+        for marker in _VOICE_CONTROL_PREFIXES
+    ):
+        clean = f"{head}{line_separator}{visible_tail}".rstrip()
+    clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
+    return clean, spoken
+
+
+def _detect_voice_language(text: str) -> str | None:
+    """Return EN/PT/IT only when distinctive word evidence has a clear winner."""
+    words = re.findall(r'[^\W\d_]+', (text or '').casefold())
+    ranked = sorted(
+        ((sum(word in hints for word in words), language)
+         for language, hints in _VOICE_LANGUAGE_HINTS.items()),
+        reverse=True,
+    )
+    return ranked[0][1] if ranked[0][0] >= 2 and ranked[0][0] - ranked[1][0] >= 2 else None
+
+
+def _select_speak_text(text: str, language_reference: str = '') -> str:
+    """Select distinct marked speech only when the latest-user language can be verified."""
+    marker_count = len(_SPEAK_MARKER_RE.findall(text or '')) + len(
+        _SPEAK_MANGLED_RE.findall(text or '')
+    )
+    clean, spoken = _extract_speak_markers(text)
+    if marker_count != 1:
+        if marker_count:
+            logger.warning(
+                "Suppressed reply with %d ::speak markers; exactly one is required", marker_count
+            )
+        return ''
+    if not spoken:
+        return ''
+    must_verify_language = bool(language_reference.strip())
+    expected_language = _detect_voice_language(language_reference if must_verify_language else clean)
+    for line in spoken:
+        spoken_language = _detect_voice_language(line)
+        if clean and line in clean:
+            logger.warning("Suppressed ::speak line duplicated from the visible reply")
+            return ''
+        if must_verify_language and (not expected_language or not spoken_language):
+            logger.warning("Suppressed ::speak line whose language could not be verified")
+            return ''
+        if expected_language and spoken_language != expected_language:
+            logger.warning(
+                "Suppressed ::speak language mismatch: expected=%s spoken=%s",
+                expected_language, spoken_language,
+            )
+            return ''
+    return " ".join(spoken)
 
 
 def _parse_tone_markers(text: str) -> dict[str, float]:
@@ -2737,9 +2812,9 @@ class BasePlatformAdapter(ABC):
         text = f"{caption}\n{text}" if caption else text
         return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
 
-    def prepare_tts_text(self, text: str) -> str:
-        """Select explicit ``::speak{...}`` content; unmarked replies stay silent."""
-        return " ".join(_extract_speak_markers(text)[1])
+    def prepare_tts_text(self, text: str, language_reference: str = '') -> str:
+        """Select distinct marked speech; clear display-language drift stays silent."""
+        return _select_speak_text(text, language_reference)
 
     @staticmethod
     def strip_voice_markers_for_display(text: str) -> str:
@@ -3667,7 +3742,9 @@ class BasePlatformAdapter(ABC):
             hi = _or_default(lambda: int(os.getenv("HERMES_HUMAN_DELAY_MAX_MS", str(hi))), hi)
         return random.uniform(lo / 1000.0, hi / 1000.0)
 
-    async def _synthesize_auto_tts(self, text_content: str) -> Tuple[List[str], Optional[str]]:
+    async def _synthesize_auto_tts(
+        self, text_content: str, language_reference: str = ''
+    ) -> Tuple[List[str], Optional[str]]:
         """Synthesize auto-TTS audio -> ``(existing_paths, requested_path)``; empty/None on failure
         (logged, never raised). Path built platform-aware HERE: HERMES_SESSION_PLATFORM is cleared
         post-handler."""
@@ -3676,7 +3753,7 @@ class BasePlatformAdapter(ABC):
         try:
             from tools.tts_tool import text_to_speech_tool, check_tts_requirements
             if check_tts_requirements():
-                speech_text = self.prepare_tts_text(text_content)
+                speech_text = self.prepare_tts_text(text_content, language_reference)
                 if not speech_text:
                     return paths, requested_path
                 requested_path = build_auto_tts_output_path(self.platform)
@@ -4020,6 +4097,9 @@ class BasePlatformAdapter(ABC):
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
+        # Preserve the human-authored text before the runner prepends skills, reply context, or
+        # other model-facing material. Queued recursion may replace this with its terminal event.
+        event._voice_language_reference = event.text or ""
         delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
@@ -4056,7 +4136,9 @@ class BasePlatformAdapter(ABC):
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, speech_source, media_files):
-                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(speech_source)
+                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(
+                        speech_source, getattr(event, "_voice_language_reference", ""),
+                    )
                 text_result = None
                 if text_content:
                     text_result = await self._send_final_text(

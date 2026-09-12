@@ -2716,7 +2716,8 @@ def _strip_response_attachments_for_direct_send(response: str, adapter) -> str:
     and ordinary image URLs visible because the post-stream uploader intentionally ignores them (#20834).
     """
     _, cleaned = adapter.extract_media(response)
-    return cleaned.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "").strip()
+    cleaned = cleaned.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
+    return BasePlatformAdapter.strip_voice_markers_for_display(cleaned)
 
 
 def _skill_slug_from_frontmatter(skill_md: Path) -> tuple[str | None, str | None]:

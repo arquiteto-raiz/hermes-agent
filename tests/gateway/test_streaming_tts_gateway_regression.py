@@ -8,9 +8,8 @@ on ordinary gateway turns.  The hardening moves the consumer into a
 ``streaming_tts_consumer_holder`` created on the event-loop thread.
 
 This test exercises the real ``_run_agent`` → ``_run_agent_inner`` path
-with a voice input message type so the streaming-TTS consumer setup
-branch is entered.  The fake agent returns synchronously, the executor
-finishes, and the outer finalisation code runs — proving no NameError.
+with voice input. Raw model deltas must never start TTS because only the
+validated final ``::speak`` excerpt is speech-authoritative.
 """
 
 import asyncio
@@ -119,23 +118,17 @@ def _setup_monkeypatches(monkeypatch, tmp_path):
     monkeypatch.setattr(tools_config, "_get_platform_tools", lambda user_config, platform_key: {"core"})
 
 
-def test_run_agent_voice_turn_no_name_error(monkeypatch, tmp_path):
-    """A voice-input turn must complete without a _streaming_tts_consumer NameError.
-
-    The streaming-TTS consumer setup is entered (voice input + auto-TTS),
-    but since no adapter is configured the consumer setup is skipped.  The
-    outer finalisation path still runs and must not raise NameError when
-    reading ``streaming_tts_consumer_holder``.
-    """
+def test_run_agent_voice_turn_does_not_start_raw_streaming_tts(monkeypatch, tmp_path):
+    """A voice-input turn leaves raw-delta TTS disabled."""
     _setup_monkeypatches(monkeypatch, tmp_path)
     runner = _make_runner()
 
-    # No adapter for this source → consumer setup skipped, but the outer
-    # finalisation path still runs with streaming_tts_consumer_holder[0]=None.
+    # The final marker path runs after generation; starting raw TTS here would
+    # speak draft deltas before that marker can be validated.
     monkeypatch.setattr(
         gateway_run.GatewayRunner,
-        "_adapter_for_source",
-        lambda self, source: None,
+        "_run_agent_start_streaming_tts",
+        MagicMock(side_effect=AssertionError("raw streaming TTS must stay disabled")),
     )
 
     async def _run():
@@ -152,5 +145,4 @@ def test_run_agent_voice_turn_no_name_error(monkeypatch, tmp_path):
 
     result = asyncio.new_event_loop().run_until_complete(_run())
     assert result["final_response"] == "Hello from the agent."
-
 

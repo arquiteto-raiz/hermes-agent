@@ -839,8 +839,8 @@ class TurnRunner:
     def _setup_stream_consumer(self, platform_key):
         ctx = self._ctx
         stream_consumer = None
-        # The streaming-TTS consumer is created on the outer loop thread before run_sync launches;
-        # run_sync only reads it via the holder for delta-callback wiring.
+        # The raw-delta TTS seam is intentionally dormant while final ``::speak`` text is the
+        # speech authority. Keep the holder wiring for explicit consumers; normal turns leave it empty.
         stts = ctx.streaming_tts_consumer_holder[0]
         scfg = getattr(getattr(self._runner, 'config', None), 'streaming', None)
         if scfg is None:

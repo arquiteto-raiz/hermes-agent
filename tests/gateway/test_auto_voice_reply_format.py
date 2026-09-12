@@ -46,11 +46,70 @@ class TestAutoVoiceReplyFormat:
             })
 
         with patch("tools.tts_tool.text_to_speech_tool", side_effect=fake_tts):
-            await runner._send_voice_reply(event, "hello from auto tts")
+            await runner._send_voice_reply(
+                event,
+                "The final report is complete.\n::speak{Everything is ready now.}",
+            )
 
         assert requested_paths and requested_paths[0].endswith(".ogg")
         adapter.send_voice.assert_awaited_once()
         assert adapter.send_voice.await_args.kwargs["audio_path"].endswith(".ogg")
+
+    @pytest.mark.asyncio
+    async def test_runner_suppresses_spoken_language_mismatch(self):
+        runner = _make_runner()
+        adapter = _make_adapter(Platform.TELEGRAM)
+        runner.adapters[Platform.TELEGRAM] = adapter
+
+        with patch("tools.tts_tool.text_to_speech_tool") as tts:
+            await runner._send_voice_reply(
+                _make_event(Platform.TELEGRAM),
+                "Everything is frozen and the report is complete.\n"
+                "::speak{Tranque, o carro está fechado. Faltam duas coisas suas: o push da "
+                "branch, e a gente conversa do revisor nativo quando tu quiser bater o orçamento.}",
+            )
+
+        tts.assert_not_called()
+        adapter.send_voice.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_streamed_runner_fails_closed_on_short_language_mismatch(self):
+        runner = _make_runner()
+        adapter = _make_adapter(Platform.TELEGRAM)
+        runner.adapters[Platform.TELEGRAM] = adapter
+        event = _make_event(Platform.TELEGRAM)
+        event.text = "Yep."
+
+        with patch("tools.tts_tool.text_to_speech_tool") as tts:
+            await runner._send_voice_reply(event, "Done.\n::speak{Tudo certo.}")
+
+        tts.assert_not_called()
+        adapter.send_voice.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_streamed_runner_uses_user_text_captured_before_skill_injection(self):
+        runner = _make_runner()
+        adapter = _make_adapter(Platform.TELEGRAM)
+        runner.adapters[Platform.TELEGRAM] = adapter
+        event = _make_event(Platform.TELEGRAM)
+        event._voice_language_reference = (
+            "Você pode verificar o relatório e me dizer quando está pronto?"
+        )
+        event.text = "[ENGLISH SKILL INSTRUCTIONS]\n\n" + event._voice_language_reference
+
+        def fake_tts(*, text, output_path):
+            assert text == "Tá tudo certo. A verificação terminou."
+            Path(output_path).write_bytes(b"fake audio")
+            return json.dumps({"success": True, "file_path": output_path})
+
+        with patch("tools.tts_tool.text_to_speech_tool", side_effect=fake_tts):
+            await runner._send_voice_reply(
+                event,
+                "O relatório está completo e a última checagem passou.\n"
+                "::speak{Tá tudo certo. A verificação terminou.}",
+            )
+
+        adapter.send_voice.assert_awaited_once()
 
     def test_should_send_voice_reply_streamed_global_auto_tts_fires(self):
         """Streamed reply + global voice.auto_tts (no /voice opt-in) sends voice.
@@ -93,6 +152,26 @@ class TestAutoVoiceReplyFormat:
         voice_event = _make_event(Platform.TELEGRAM, chat_id="123", message_type=MessageType.VOICE)
         assert runner._should_send_voice_reply(voice_event, "hello", [], already_sent=True) is True
 
+    def test_base_adapter_owns_non_streamed_tts_for_every_input_type(self):
+        runner = _make_runner()
+        runner._voice_mode["telegram:123"] = "all"
+        adapter = _make_adapter(Platform.TELEGRAM)
+        adapter._should_auto_tts_for_chat = MagicMock(return_value=True)
+        runner.adapters[Platform.TELEGRAM] = adapter
+
+        for message_type in (MessageType.TEXT, MessageType.VOICE):
+            event = _make_event(
+                Platform.TELEGRAM,
+                chat_id="123",
+                message_type=message_type,
+            )
+            assert runner._should_send_voice_reply(
+                event, "reply", [], already_sent=False
+            ) is False
+            assert runner._should_send_voice_reply(
+                event, "reply", [], already_sent=True
+            ) is True
+
 def _make_runner() -> GatewayRunner:
     with patch("gateway.run.GatewayRunner._load_voice_modes", return_value={}):
         runner = GatewayRunner.__new__(GatewayRunner)
@@ -110,7 +189,7 @@ def _make_adapter(platform: Platform) -> MagicMock:
 
 def _make_event(platform: Platform, chat_id: str = "123", message_type: MessageType = MessageType.TEXT) -> MessageEvent:
     return MessageEvent(
-        text="trigger",
+        text="Please send the final report when everything is ready.",
         source=SessionSource(
             platform=platform,
             chat_id=chat_id,
