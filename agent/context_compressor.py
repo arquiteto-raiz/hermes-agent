@@ -888,17 +888,26 @@ def _build_state_evidence(
             rows.append(row)
     selected: list[str] = []
     used = 0
-    for row in reversed(rows):
+    # User-verbatim state is the highest-value ledger content: when the char
+    # budget forces eviction it is allocated first, so the user's decisions and
+    # corrections survive and tool noise goes out first. Newest-first within
+    # each group; a row too large for the remaining budget is skipped, not a
+    # reason to stop. The printed ledger keeps its original oldest-first
+    # order regardless of allocation order.
+    newest_first = list(reversed(rows))
+    user_rows = [r for r in newest_first if r.startswith("- [user] ")]
+    tool_rows = [r for r in newest_first if not r.startswith("- [user] ")]
+    chosen: set[str] = set()
+    for row in user_rows + tool_rows:
         if used + len(row) > _LEAN_STATE_EVIDENCE_BUDGET_CHARS:
-            break
-        selected.append(row)
+            continue
+        chosen.add(row)
         used += len(row)
-    if not selected:
+    if not chosen:
         return ""
-    selected.reverse()
     return (
         "\n\n" + _LEAN_STATE_EVIDENCE_HEADING + "\n"
-        + "\n".join(selected)
+        + "\n".join(r for r in rows if r in chosen)
         + "\n(Exact redacted excerpts; later rows supersede earlier ones. Use session_search for surrounding context.)"
     )
 

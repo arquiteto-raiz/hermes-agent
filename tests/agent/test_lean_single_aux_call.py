@@ -55,6 +55,17 @@ def _llm_response(text):
     return resp
 
 
+def _ledger_rows(summary: str) -> list[str]:
+    """The State Evidence ledger as a list of full '- [...]' rows (oldest first)."""
+    marker = _LEAN_STATE_EVIDENCE_HEADING + "\n"
+    start = summary.find(marker)
+    assert start >= 0, "ledger section missing"
+    body = summary[start + len(marker):]
+    end = body.find("\n## ")
+    section = body[:end] if end >= 0 else body
+    return [ln for ln in section.splitlines() if ln.startswith("- [")]
+
+
 def _big_region(n_rounds=60, tool_chars=6_000):
     """Synthetic compacted region: user + assistant/tool rounds, ~360K chars."""
     turns = [
@@ -150,6 +161,86 @@ class TestLeanSingleAuxiliaryCall:
         assert "keep region eu-west-3" in summary
         assert "region is now eu-central-2" in summary
         assert "Model-invented state" not in summary
+
+    def test_state_evidence_user_rows_survive_budget_eviction_before_tool_rows(self):
+        """When the 12k char budget forces eviction, user-verbatim rows are kept
+        and tool rows go first. Under the old newest-first allocation the user
+        decision below would have been the FIRST row evicted."""
+        c = _mk_compressor()
+        # 18 distinct tool rows, each excerpted to ~700 chars: ~12.9k of tool
+        # noise — with the two user rows the 12k budget MUST evict, and under
+        # the old newest-first allocation the OLDEST row (the user decision)
+        # was the first out. Under user-priority it is the newest tool noise
+        # that goes.
+        tool_turns = []
+        for i in range(18):
+            line = (f"Status: build-{i:02d} failed exit=1 " + "x" * 700).strip()
+            tool_turns.append({
+                "role": "tool",
+                "tool_call_id": f"tc{i}",
+                "content": "noise\n" + line,
+            })
+        turns = [
+            {"role": "user", "content": "Decision: ship behind the feature flag, do not force rollout."},
+            *tool_turns,
+            {"role": "user", "content": "Correction: ship behind the flag only on staging, not prod."},
+        ]
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_llm_response(SUMMARY_BODY),
+        ):
+            out = c._generate_summary(turns)
+        assert out is not None
+        rows = _ledger_rows(out)
+        joined = "\n".join(rows)
+        # Both user rows survive...
+        assert any("Decision: ship behind the feature flag" in r for r in rows)
+        assert any("Correction: ship behind the flag only on staging" in r for r in rows)
+        # ...while oldest tool rows were evicted and newest kept.
+        assert "Status: build-00 failed" not in joined
+        assert "Status: build-15 failed" in joined
+        assert out.count(_LEAN_STATE_EVIDENCE_HEADING) == 1
+
+    def test_state_evidence_repeated_user_statement_still_dedupes(self):
+        """Exact-text dedupe is unchanged for verbatim repeats: a repeated
+        identical user statement collapses to one ledger row."""
+        c = _mk_compressor()
+        turns = [
+            {"role": "user", "content": "Constraint: keep the region pinned to eu-west-3."},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "Constraint: keep the region pinned to eu-west-3."},
+        ]
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_llm_response(SUMMARY_BODY),
+        ):
+            out = c._generate_summary(turns)
+        assert out is not None
+        rows = _ledger_rows(out)
+        assert sum("keep the region pinned to eu-west-3" in r for r in rows) == 1
+        # The verbatim user-messages section keeps BOTH occurrences (by design).
+        assert out.count("> Constraint: keep the region pinned to eu-west-3.") == 2
+        assert out.count(_LEAN_STATE_EVIDENCE_HEADING) == 1
+
+    def test_state_evidence_output_order_stays_oldest_first(self):
+        """Selection-priority change must not reorder the printed ledger."""
+        c = _mk_compressor()
+        turns = [
+            {"role": "user", "content": "Decision: A first."},
+            {"role": "tool", "tool_call_id": "tc0", "content": "Status: B middle."},
+            {"role": "user", "content": "Decision: C last."},
+        ]
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_llm_response(SUMMARY_BODY),
+        ):
+            out = c._generate_summary(turns)
+        assert out is not None
+        rows = _ledger_rows(out)
+        ia = next(i for i, r in enumerate(rows) if "Decision: A first." in r)
+        ib = next(i for i, r in enumerate(rows) if "Status: B middle." in r)
+        ic = next(i for i, r in enumerate(rows) if "Decision: C last." in r)
+        assert ia < ib < ic
 
     def test_exactly_one_call_llm_per_lean_attempt(self):
         c = _mk_compressor()

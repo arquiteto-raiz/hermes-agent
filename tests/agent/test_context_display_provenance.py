@@ -23,8 +23,8 @@ def test_context_provenance_follows_the_selected_number():
             assert data.get("context_source") == source
             estimated = source != "provider_usage"
             assert data.get("context_estimated") is estimated
-            summary = next(s for s in render_context_breakdown_lines(data) if s.startswith("Context window:"))
-            assert ("Context window: ~" in summary) is estimated
+            summary = next(s for s in render_context_breakdown_lines(data) if s.startswith("Effective input:"))
+            assert ("Effective input: ~" in summary) is estimated
 
 
 def test_preflight_seed_does_not_label_actual_usage_estimated():
