@@ -457,15 +457,38 @@ def _project_client_message(message: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _strip_voice_controls_from_message(message: Dict[str, Any]) -> Dict[str, Any]:
-    """Return an assistant message without display-only voice controls."""
-    if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
-        return message
-    content = BasePlatformAdapter.strip_voice_markers_for_display(message["content"])
-    if content == message["content"]:
-        return message
-    clean = dict(message)
-    clean["content"] = content
+    """Remove obsolete voice controls from a replayed message."""
+    clean = message
+    if message.get("role") == "assistant":
+        for field in ("content", "api_content"):
+            if not isinstance(message.get(field), str):
+                continue
+            content = BasePlatformAdapter.strip_voice_markers_for_display(message[field])
+            if content != message[field]:
+                clean = dict(clean)
+                clean[field] = content
+    elif message.get("role") == "user" and isinstance(message.get("api_content"), str):
+        if "[voice contract" in message["api_content"].casefold():
+            clean = dict(message)
+            clean.pop("api_content", None)
     return clean
+
+
+def _strip_voice_controls_from_result(result: Any) -> Any:
+    """Remove display-only voice controls from a completed agent result in place."""
+    if not isinstance(result, dict):
+        return result
+    if isinstance(result.get("final_response"), str):
+        result["final_response"] = BasePlatformAdapter.strip_voice_markers_for_display(
+            result["final_response"]
+        )
+    if isinstance(result.get("messages"), list):
+        result["messages"] = [
+            _strip_voice_controls_from_message(message)
+            if isinstance(message, dict) else message
+            for message in result["messages"]
+        ]
+    return result
 
 
 def _auto_truncate_response_history(
@@ -3727,17 +3750,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, agent: Any, result: Any, session_id: Optional[str], *, route, requested_runtime, route_source,
         confirmed_runtime_lock: bool) -> tuple:
         """Attach usage, effective session id, ``_compressed`` and runtime metadata to a finished turn."""
-        if isinstance(result, dict):
-            if isinstance(result.get("final_response"), str):
-                result["final_response"] = self.strip_voice_markers_for_display(
-                    result["final_response"]
-                )
-            if isinstance(result.get("messages"), list):
-                result["messages"] = [
-                    _strip_voice_controls_from_message(message)
-                    if isinstance(message, dict) else message
-                    for message in result["messages"]
-                ]
+        _strip_voice_controls_from_result(result)
         usage = {"input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
                  "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
                  "total_tokens": getattr(agent, "session_total_tokens", 0) or 0}

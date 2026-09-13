@@ -16926,6 +16926,109 @@ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch)
         server._sessions.pop("sid-live", None)
 
 
+def test_desktop_hides_voice_controls_and_drops_legacy_contract(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    events = []
+    old_history = [
+        {
+            "role": "user",
+            "content": "old question",
+            "api_content": "old question\n\n[voice contract — always end with ::speak{Português}]",
+        },
+        {
+            "role": "assistant",
+            "content": "Old answer.\n\n::speak{Resposta antiga.}",
+        },
+    ]
+
+    class _Agent:
+        model = "model-live"
+
+        def run_conversation(self, prompt, conversation_history=None, stream_callback=None, **_kwargs):
+            assert conversation_history == [
+                {"role": "user", "content": "old question"},
+                {"role": "assistant", "content": "Old answer."},
+            ]
+            stream_callback("English answer.\n\n::sp")
+            stream_callback("eak{Resposta em português.}")
+            started.set()
+            assert release.wait(2), "test timed out waiting to finish fake model turn"
+            return {
+                "final_response": "English answer.\n\n::speak{Resposta em português.}",
+                "messages": [
+                    *conversation_history,
+                    {"role": "user", "content": prompt},
+                    {
+                        "role": "assistant",
+                        "content": "English answer.\n\n::speak{Resposta em português.}",
+                    },
+                ],
+            }
+
+    server._sessions["sid-voice"] = _session(agent=_Agent(), history=old_history)
+    monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
+    monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
+    monkeypatch.setattr(server, "_get_db", lambda: None)
+    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+
+    def _emit(event, sid, payload=None):
+        events.append((event, payload))
+        if event == "message.complete":
+            done.set()
+
+    monkeypatch.setattr(server, "_emit", _emit)
+
+    try:
+        submit = server.handle_request(
+            {
+                "id": "submit",
+                "method": "prompt.submit",
+                "params": {"session_id": "sid-voice", "text": "answer in English"},
+            }
+        )
+        assert submit["result"]["status"] == "streaming"
+        assert started.wait(2), "fake model did not stream"
+
+        active = server.handle_request(
+            {
+                "id": "activate",
+                "method": "session.activate",
+                "params": {"session_id": "sid-voice"},
+            }
+        )["result"]
+        assert active["inflight"]["assistant"] == "English answer."
+        assert active["messages"] == [
+            {"role": "user", "text": "old question"},
+            {"role": "assistant", "text": "Old answer."},
+        ]
+
+        release.set()
+        assert done.wait(2), "fake model turn did not complete"
+        complete = next(payload for event, payload in events if event == "message.complete")
+        assert complete["text"] == "English answer."
+        assert "::speak" not in "".join(
+            str(payload) for event, payload in events if event.startswith("message.")
+        )
+
+        settled = server.handle_request(
+            {
+                "id": "activate-done",
+                "method": "session.activate",
+                "params": {"session_id": "sid-voice"},
+            }
+        )["result"]
+        assert settled["messages"][-1] == {
+            "role": "assistant",
+            "text": "English answer.",
+        }
+    finally:
+        release.set()
+        done.wait(2)
+        server._sessions.pop("sid-voice", None)
+
+
 def test_session_activate_returns_prompt_queued_during_busy_turn(monkeypatch):
     """A full client restart must recover an accepted next-turn prompt.
 

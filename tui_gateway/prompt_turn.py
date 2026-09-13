@@ -472,8 +472,13 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     _sync_bot_capabilities(sid, session)  # Bot Chat: adopt Settings->Capabilities edits
     st.agent = agent = session["agent"]
     # Snapshot after the model sync: a deferred switch's history mutation belongs to this turn.
+    from gateway.platforms.api_server import _strip_voice_controls_from_message
     with session["history_lock"]:
-        st.history = list(session["history"])
+        st.history = [
+            _strip_voice_controls_from_message(message)
+            if isinstance(message, dict) else message
+            for message in session["history"]
+        ]
         st.history_version = int(session.get("history_version", 0))
     cwd = _session_cwd(session)
     _register_session_cwd(session)
@@ -514,6 +519,9 @@ def _invoke_agent(
     turn_author: dict | None = None) -> None:
     """Wire the streaming callbacks and run the conversation into ``st.result``."""
     agent = st.agent
+    from gateway.platforms.api_server import (
+        _VoiceControlStreamFilter, _strip_voice_controls_from_result)
+    from gateway.platforms.base import BasePlatformAdapter
 
     def _stream(delta):
         with session["history_lock"]:
@@ -528,14 +536,17 @@ def _invoke_agent(
     # Interim assistant text (commentary beside tool calls, pre-nudge final answer) is sealed
     # by the desktop as its own segment instead of being lost to message.complete.
     def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
-        _emit("message.interim", sid, {"text": text, "already_streamed": already_streamed})
+        text = BasePlatformAdapter.strip_voice_markers_for_display(text)
+        if text:
+            _emit("message.interim", sid, {"text": text, "already_streamed": already_streamed})
     agent.interim_assistant_callback = (
         _interim_assistant_cb if _load_interim_assistant_messages() else None)
     # A synthesized turn is typed at turn START so a crash persist writes a timeline event,
     # not a raw user bubble; the post-turn stamp is the fallback for an older agent.
+    voice_stream = _VoiceControlStreamFilter(_stream)
     st.run_kwargs = run_kwargs = {
         "conversation_history": list(st.history),
-        "stream_callback": _stream,
+        "stream_callback": voice_stream,
         "persist_user_message": (
             _build_persist_user_message(prompt, images, run_message) if images else prompt)}
     try:
@@ -557,10 +568,13 @@ def _invoke_agent(
     try:
         st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
+        with contextlib.suppress(Exception):
+            voice_stream.finish()
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()
         _usage_thread.join()
+    st.result = _strip_voice_controls_from_result(st.result)
 
 
 def _absorb_turn_result(
