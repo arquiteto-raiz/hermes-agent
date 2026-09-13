@@ -21,6 +21,7 @@ from tools.session_search_tool import (
     _is_compacted_message,
     _resolve_to_parent,
     _session_link,
+    _simple_lineage_or_pairs,
     session_search,
 )
 
@@ -81,6 +82,7 @@ class TestSchema:
         assert "window" in params
         # Shared
         assert "role_filter" in params
+        assert params["scope"]["enum"] == ["lineage"]
         # Mode is inferred from which args are set — no explicit mode param
         assert "mode" not in params
 
@@ -98,7 +100,7 @@ class TestSchema:
             "sort",
             "profile",
         ]
-        assert parameters == [*historical_prefix, "detail"]
+        assert parameters == [*historical_prefix, "detail", "scope"]
 
 
 class TestFormatTimestamp:
@@ -891,6 +893,117 @@ class TestCompactionDiscoveryBothLayers:
         assert any("obsidian gateway migration" in c for c in bookend_contents)
 
 
+class TestLineageScopedDiscovery:
+    def test_returns_three_archived_windows_and_excludes_live_rows(self, db):
+        db.create_session("s_scope", source="cli")
+        archived_ids = []
+        for i in range(3):
+            archived_ids.append(db.append_message(
+                "s_scope", role="user", content=f"lineage-needle archived fact {i}"))
+            db.append_message("s_scope", role="assistant", content=f"context for archived fact {i}")
+        db.archive_and_compact("s_scope", [{"role": "assistant", "content": "summary"}])
+        live_id = db.append_message("s_scope", role="user", content="lineage-needle live fact")
+        rewind_id = db.append_message("s_scope", role="user", content="lineage-needle rewound fact")
+        db._conn.execute("UPDATE messages SET active = 0, compacted = 0 WHERE id = ?", (rewind_id,))
+        db._conn.commit()
+
+        result = json.loads(session_search(
+            query="lineage-needle", scope="lineage", limit=10, db=db, current_session_id="s_scope",
+        ))
+
+        assert result["success"] is True
+        assert result["scope"] == "lineage"
+        assert [entry["match_message_id"] for entry in result["results"]] == archived_ids
+        assert live_id not in [entry["match_message_id"] for entry in result["results"]]
+        assert rewind_id not in [entry["match_message_id"] for entry in result["results"]]
+        assert all(entry["detail"] == "full" and entry["messages"] for entry in result["results"])
+
+    def test_scope_excludes_other_sessions_and_allows_archived_tool_output(self, db):
+        db.create_session("s_parent", source="cli")
+        tool_id = db.append_message("s_parent", role="tool", content="scope-tool-needle archived payload")
+        db.end_session("s_parent", "compression")
+        db.create_session("s_current", source="cli", parent_session_id="s_parent")
+        db.create_session("s_other", source="cli")
+        db.append_message("s_other", role="tool", content="scope-tool-needle unrelated payload")
+        db._conn.commit()
+
+        result = json.loads(session_search(
+            query="scope-tool-needle", role_filter="tool", scope="lineage", db=db,
+            current_session_id="s_current",
+        ))
+
+        assert result["success"] is True
+        assert [entry["match_message_id"] for entry in result["results"]] == [tool_id]
+
+    def test_scope_requires_current_session(self, db):
+        result = json.loads(session_search(query="anything", scope="lineage", db=db))
+        assert result["success"] is False
+        assert "current session" in result["error"]
+
+    def test_live_matches_cannot_starve_archived_hit_before_sql_limit(self, db):
+        db.create_session("s_starve", source="cli")
+        archived_id = db.append_message("s_starve", role="user", content="starvationneedle archived")
+        db.archive_and_compact("s_starve", [{"role": "assistant", "content": "summary"}])
+        for _ in range(301):
+            db.append_message("s_starve", role="user", content="starvationneedle " * 20)
+        db._conn.commit()
+
+        result = json.loads(session_search(
+            query="starvationneedle", scope="lineage", db=db, current_session_id="s_starve",
+        ))
+
+        assert result["success"] is True
+        assert [entry["match_message_id"] for entry in result["results"]] == [archived_id]
+
+    def test_simple_or_pairs_diversify_archived_windows(self, db):
+        db.create_session("s_or", source="cli")
+        for _ in range(10):
+            db.append_message("s_or", role="user", content="commonorbait only")
+        target_id = db.append_message("s_or", role="user", content="desiredalpha desiredbravo target")
+        db.archive_and_compact("s_or", [{"role": "assistant", "content": "summary"}])
+        db._conn.commit()
+
+        result = json.loads(session_search(
+            query="commonorbait OR desiredalpha OR desiredbravo", scope="lineage", db=db,
+            current_session_id="s_or",
+        ))
+
+        assert result["success"] is True
+        hit_ids = [entry["match_message_id"] for entry in result["results"]]
+        assert target_id in hit_ids
+        assert len(hit_ids) == len(set(hit_ids)) <= 3
+
+    def test_simple_primary_and_complex_or_parser_are_unchanged(self):
+        assert _simple_lineage_or_pairs("ordinaryneedle") == []
+        assert _simple_lineage_or_pairs("common OR (rare AND target)") == []
+        assert _simple_lineage_or_pairs("foo-bar OR config.toml") == [("foo-bar", "config.toml")]
+        assert _simple_lineage_or_pairs("user@host OR target") == []
+
+    def test_scoped_or_queries_are_bounded(self, db, monkeypatch):
+        db.create_session("s_bound", source="cli")
+        db.append_message("s_bound", role="user", content="boundone boundtwo boundthree")
+        db.archive_and_compact("s_bound", [{"role": "assistant", "content": "summary"}])
+        db._conn.commit()
+        original = db.search_messages
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append((kwargs["limit"], kwargs.get("sort")))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(db, "search_messages", spy)
+        session_search(
+            query="boundone OR boundtwo OR boundthree", scope="lineage", db=db, current_session_id="s_bound",
+        )
+        assert calls == [(6, None), (1, "oldest"), (1, "oldest"), (1, "oldest")]
+        calls.clear()
+        session_search(
+            query="boundone OR boundtwo OR boundthree", scope="lineage", sort="newest", db=db,
+            current_session_id="s_bound",
+        )
+        assert calls == [(6, "newest"), (1, "newest"), (1, "newest"), (1, "newest")]
+
+
 # =========================================================================
 # Teknium review round 2: rewind exclusion + delegation-under-compression
 # =========================================================================
@@ -1158,4 +1271,3 @@ class TestNewResetLineageBrowse:
         result = json.loads(session_search(db=db, current_session_id="s_other"))
         sids = [r["session_id"] for r in result["results"]]
         assert "s_legacy_child" in sids
-

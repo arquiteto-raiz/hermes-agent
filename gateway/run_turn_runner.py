@@ -33,6 +33,7 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+_SKILLS_MANIFEST_CHECK_INTERVAL_S = 30.0
 
 
 class _ExecApprovalDeclined(RuntimeError):
@@ -1424,6 +1425,51 @@ class TurnRunner:
         if note:
             ctx.message = note + "\n\n" + ctx.message
 
+    def _refresh_skills_for_turn(self, agent) -> None:
+        """Pick up skill edits between turns without a gateway restart."""
+        try:
+            from agent.skill_commands import (
+                _resolve_skill_commands_home, _resolve_skill_commands_platform, build_skills_reload_note,
+                published_skills_source_manifest, reload_skills, skills_source_manifest,
+            )
+            lock = getattr(self._runner, "_skills_manifest_check_lock", None)
+            if lock is None:
+                lock = self._runner._skills_manifest_check_lock = threading.Lock()
+            with lock:
+                now = time.monotonic()
+                scope = (_resolve_skill_commands_platform(), _resolve_skill_commands_home())
+                next_checks = getattr(self._runner, "_skills_manifest_next_checks", None)
+                if not isinstance(next_checks, dict):
+                    next_checks = self._runner._skills_manifest_next_checks = {}
+                if now < next_checks.get(scope, 0.0):
+                    return
+                next_checks[scope] = now + _SKILLS_MANIFEST_CHECK_INTERVAL_S
+                current = skills_source_manifest()
+                key = tuple(current)
+                baselines = getattr(self._runner, "_skills_source_manifests", None)
+                if not isinstance(baselines, dict):
+                    baselines = self._runner._skills_source_manifests = {}
+                previous = getattr(agent, "_skills_source_manifest", None)
+                if previous is None:
+                    previous = baselines.get(key)
+                if previous is None:
+                    previous = published_skills_source_manifest()
+                baselines[key] = current
+                agent._skills_source_manifest = current
+                if previous is None or previous == current:
+                    return
+                result = reload_skills(manifest=current)
+            from agent.system_prompt import invalidate_system_prompt
+            invalidate_system_prompt(agent)
+            note = build_skills_reload_note(result, "AUTOMATIC SKILLS RELOAD")
+            if note and self._ctx.session_key:
+                pending = getattr(self._runner, "_pending_skills_reload_notes", None)
+                if not isinstance(pending, dict):
+                    pending = self._runner._pending_skills_reload_notes = {}
+                pending[self._ctx.session_key] = note
+        except Exception as exc:
+            logger.debug("Automatic skills refresh failed: %s", exc)
+
     def _resume_note_interactive(self) -> bool:
         """Interactive platforms report the restore and ask what next; event platforms (webhook,
         API server) continue the work — nobody is present to answer."""
@@ -1741,6 +1787,7 @@ class TurnRunner:
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
         self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim)
+        self._refresh_skills_for_turn(agent)
         agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
         persist_msg, persist_ts = self._prepare_turn_message(agent_history)
         result = self._run_conversation_with_approval(agent, agent_history, observed_group_context, persist_msg, persist_ts)

@@ -1047,7 +1047,7 @@ class GatewaySlashCommandsMixin(
         goes into ``_pending_skills_reload_notes[session_key]``, prepended to the NEXT user message —
         nothing out-of-band, so alternation is preserved."""
         try:
-            from agent.skill_commands import reload_skills
+            from agent.skill_commands import build_skills_reload_note, reload_skills
 
             # _run_in_executor_with_context, not a bare hop: the rescan walks
             # get_hermes_home()/skills, a contextvar override under multiplex.
@@ -1080,21 +1080,19 @@ class GatewaySlashCommandsMixin(
             # Queue a one-shot note for the next user turn in this session too. Format matches how
             # the system prompt renders pre-existing skills (``    - name: description``) so the
             # model reads the diff in the same shape as its original skill catalog.
-            sections = ["[USER INITIATED SKILLS RELOAD:"]
-            for i18n_key, note_header, items in (
-                ("gateway.reload_skills.added_header", "Added Skills:", added),
-                ("gateway.reload_skills.removed_header", "Removed Skills:", removed)):
+            for i18n_key, items in (
+                ("gateway.reload_skills.added_header", added),
+                ("gateway.reload_skills.removed_header", removed)):
                 if items:
                     formatted = [_fmt_line(item) for item in items]
                     lines += [t(i18n_key)] + formatted
-                    sections += ["", note_header] + formatted
             lines.append(t("gateway.reload_skills.total", count=total))
-            sections += ["", "Use skills_list to see the updated catalog.]"]
             session_key = self._session_key_for_source(event.source)
             if not hasattr(self, "_pending_skills_reload_notes"):
                 self._pending_skills_reload_notes = {}
-            if session_key:
-                self._pending_skills_reload_notes[session_key] = "\n".join(sections)
+            note = build_skills_reload_note(result)
+            if session_key and note:
+                self._pending_skills_reload_notes[session_key] = note
             return "\n".join(lines)
         except Exception as e:
             logger.warning("Skills reload failed: %s", e)

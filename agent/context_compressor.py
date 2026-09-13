@@ -759,6 +759,15 @@ LEAN_TAIL_CAP_TOKENS = 25_000
 _LEAN_USER_MESSAGES_BUDGET_CHARS = 24_000  # ~6K tokens
 _LEAN_USER_MESSAGE_MAX_CHARS = 4_000
 _LEAN_USER_MESSAGES_HEADING = "## User Messages (verbatim, newest first)"
+_LEAN_STATE_EVIDENCE_HEADING = "## State Evidence (verbatim, chronological)"
+_LEAN_STATE_EVIDENCE_BUDGET_CHARS = 12_000
+_LEAN_STATE_EVIDENCE_ROW_MAX_CHARS = 700
+_STATE_SIGNAL_RE = re.compile(
+    r"\b(?:active|block(?:ed|er)?|choose|chosen|constraint|correct(?:ed|ion)?|decid(?:e|ed)|decision|"
+    r"do not|don't|error|fail(?:ed|ure)?|initial setting|migration|must|never|next|paused|pending|pid|"
+    r"remain(?:s|ed)?|resume|retry|selected|state|status|supersed(?:e|ed)|todo|verify)\b",
+    re.IGNORECASE,
+)
 _LEAN_RECOVERY_HEADING = "## Context Recovery"
 # Demote tool results older than the newest N rounds so the tail budget binds
 # (the tool-group alignment floor otherwise keeps ~32K of tool output alive).
@@ -768,7 +777,11 @@ _LEAN_TAIL_DEMOTE_MIN_CHARS = 1_500
 
 def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> str:
     """One-line replacement for a demoted tail tool result."""
-    hint = f" Recover with session_search(query=..., session_id='{session_id}')" if session_id else ""
+    hint = (
+        " Recover with session_search(query='<exact quoted phrase or 2-4 distinctive AND anchors>', "
+        "scope='lineage', role_filter='tool'); retry once with OR only if the result is empty or weak."
+        if session_id else ""
+    )
     return (
         f"[{tool_name or 'tool'} output demoted at compaction — {content_len:,} "
         f"chars preserved in session history.{hint}]"
@@ -819,6 +832,77 @@ def _build_verbatim_user_section(turns: List[Dict[str, Any]]) -> str:
     )
 
 
+def _state_evidence_excerpt(content: Any) -> str:
+    """Bounded exact line around an explicit state/decision signal; empty when none."""
+    text = _content_text_for_contains(content)
+    match = _STATE_SIGNAL_RE.search(text)
+    if not match:
+        return ""
+    start = text.rfind("\n", 0, match.start()) + 1
+    end = text.find("\n", match.end())
+    line = text[start:] if end < 0 else text[start:end]
+    relative = match.start() - start
+    if len(line) > _LEAN_STATE_EVIDENCE_ROW_MAX_CHARS:
+        left = max(0, min(relative - 80, len(line) - _LEAN_STATE_EVIDENCE_ROW_MAX_CHARS))
+        right = left + _LEAN_STATE_EVIDENCE_ROW_MAX_CHARS
+        line = ("…" if left else "") + line[left:right] + ("…" if right < len(line) else "")
+    return re.sub(r"\s+", " ", _redact_compaction_text(line)).strip()
+
+
+def _state_evidence_rows(summary: str) -> list[str]:
+    """Read the deterministic ledger from a prior summary."""
+    marker = _LEAN_STATE_EVIDENCE_HEADING + "\n"
+    start = (summary or "").find(marker)
+    if start < 0:
+        return []
+    body = summary[start + len(marker):]
+    end = body.find("\n## ")
+    if end >= 0:
+        body = body[:end]
+    return [line for line in body.splitlines() if line.startswith("- [")]
+
+
+def _strip_state_evidence(summary: str) -> str:
+    """Remove any model-carried ledger so it can be rebuilt deterministically."""
+    pattern = re.compile(
+        rf"(?ms)^\s*{re.escape(_LEAN_STATE_EVIDENCE_HEADING)}\s*\n.*?(?=^## |\Z)"
+    )
+    return pattern.sub("", summary or "").rstrip()
+
+
+def _build_state_evidence(
+    turns: List[Dict[str, Any]], prior_rows: list[str] | None = None,
+) -> str:
+    """Carry bounded, redacted user/tool state across lossy sampling and iterative summaries."""
+    rows = list(prior_rows or [])
+    for msg in turns:
+        role = msg.get("role")
+        if role not in {"user", "tool"}:
+            continue
+        content = msg.get("content")
+        if role == "user" and _synthetic_user_row(_content_text_for_contains(content)):
+            continue
+        excerpt = _state_evidence_excerpt(content)
+        row = f"- [{role}] {excerpt}" if excerpt else ""
+        if row and row not in rows:
+            rows.append(row)
+    selected: list[str] = []
+    used = 0
+    for row in reversed(rows):
+        if used + len(row) > _LEAN_STATE_EVIDENCE_BUDGET_CHARS:
+            break
+        selected.append(row)
+        used += len(row)
+    if not selected:
+        return ""
+    selected.reverse()
+    return (
+        "\n\n" + _LEAN_STATE_EVIDENCE_HEADING + "\n"
+        + "\n".join(selected)
+        + "\n(Exact redacted excerpts; later rows supersede earlier ones. Use session_search for surrounding context.)"
+    )
+
+
 def _build_recovery_footer(session_id: str, region_len: int) -> str:
     """Deterministic pointer to the compacted region in session history.
     state.db keeps every pre-compaction message; naming the session_search re-access path lets the model
@@ -830,9 +914,14 @@ def _build_recovery_footer(session_id: str, region_len: int) -> str:
         f"The {region_len} compacted message(s) remain fully preserved in "
         "session history. If you need any detail this summary does not carry "
         "(exact command output, file contents, error text, earlier "
-        "reasoning), recover it with: "
-        f"session_search(query='<keywords>', session_id='{session_id}') — "
-        "do not guess at lost specifics when you can look them up."
+        "reasoning), first search with one exact quoted phrase or 2–4 "
+        "distinctive anchors (FTS uses AND by default), for example: "
+        "session_search(query='\"exact phrase\"', scope='lineage') or "
+        "session_search(query='anchor1 anchor2', scope='lineage'). Only if "
+        "that result is empty or weak, retry once with "
+        "session_search(query='anchor1 OR anchor2', scope='lineage'). For "
+        "missing tool output, add role_filter='tool'. Do not guess at lost "
+        "specifics when you can look them up."
     )
 
 
@@ -868,7 +957,7 @@ _ANCHOR_PATTERNS: "list[tuple[str, re.Pattern[str], int]]" = [
     ("PRs/issues", re.compile(r"#\d{3,6}\b"), 120),
     ("commits", re.compile(r"\b[0-9a-f]{9,40}\b"), 40),
     ("branches", re.compile(r"\b(?:fix|feat|docs|refactor|chore|salvage|ent)/[A-Za-z0-9._/-]{3,60}"), 40),
-    ("files", re.compile(r"\b[\w./-]+/[\w.-]+\.(?:py|ts|tsx|js|rs|md|yaml|yml|json|toml|sh)\b"), 80),
+    ("files", re.compile(r"(?<![\w./-])(?:~?/)?[\w.-]+(?:/[\w.-]+)+\.(?:py|ts|tsx|js|rs|md|yaml|yml|json|toml|sh)\b"), 80),
     ("errors", re.compile(r"\b(?:[A-Z][a-zA-Z]*Error|Exception|ENOSPC|EACCES|SIGKILL|Traceback)\b[^\n]{0,90}"), 40),
     ("handles", re.compile(r"@[A-Za-z0-9-]{3,30}\b"), 40),
     ("urls", re.compile(r"https?://[^\s)\"']{10,110}"), 30),
@@ -1385,11 +1474,21 @@ def _str_arg(args: dict, key: str, default: str = "") -> str:
 def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) -> str:
     """1-line summary of a tool call + result. Never raises: a malformed historical call must not crash-loop compression."""
     try:
-        return _summarize_tool_result_unguarded(tool_name, tool_args, tool_content)
+        summary = _summarize_tool_result_unguarded(tool_name, tool_args, tool_content)
     except Exception as exc:  # noqa: BLE001 — a summary must never crash compression
         logger.debug("Tool-result summary failed for %s: %s", tool_name, exc)
         _len = len(tool_content) if isinstance(tool_content, str) else 0
-        return f"[{tool_name}] ({_len:,} chars result)"
+        summary = f"[{tool_name}] ({_len:,} chars result)"
+    if tool_name == "clarify":
+        return summary
+    try:
+        preview = _state_evidence_excerpt(tool_content)
+    except Exception as exc:  # keep the never-raises contract above
+        logger.debug("Tool-result state preview failed for %s: %s", tool_name, exc)
+        preview = ""
+    if len(preview) > 240:
+        preview = preview[:237].rstrip() + "..."
+    return summary if not preview or preview in summary else f"{summary}; state: {preview}"
 
 
 def _sum_terminal(name, args, content, content_len, line_count):
@@ -3141,6 +3240,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         """Append deterministic lean-mode sections to a summary; no-op in legacy mode."""
         if getattr(self, "tail_mode", "lean") != "lean":
             return summary
+        prior_state = _state_evidence_rows(self._previous_summary or "")
+        summary = _strip_state_evidence(summary)
+        summary += _build_state_evidence(turns_to_summarize, prior_state)
         for heading, build in (
             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),

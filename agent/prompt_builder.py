@@ -205,8 +205,13 @@ MEMORY_GUIDANCE = build_memory_guidance(True, True)
 USER_PROFILE_GUIDANCE = build_memory_guidance(False, True)
 
 SESSION_SEARCH_GUIDANCE = (
-    "When the user references something from a past conversation or you suspect relevant cross-session "
-    "context exists, use session_search to recall it before asking them to repeat themselves."
+    "Use the active semantic-memory provider for relevant cross-session facts and the current topic; when "
+    "current-query accuracy matters, call its recall tool explicitly. Treat a context-compaction summary as "
+    "working continuity for this session. Use session_search for exact prior decisions, paths, outputs, or "
+    "details from preserved transcripts before asking the user to repeat them. Search first with one exact "
+    "quoted phrase or 2–4 distinctive anchors (AND); retry once with OR only when that result is empty or weak, "
+    "add scope='lineage' for details removed by compaction in the current conversation, and add "
+    "role_filter='tool' when recovering tool output."
 )
 
 # The opening sentence is worded deliberately: Anthropic's server-side filter rejected the previous phrasing

@@ -20,6 +20,11 @@ from agent.context_compressor import (
     _LEAN_ANCHOR_HEADING,
     _LEAN_RECOVERY_HEADING,
     _LEAN_SESSION_LOG_HEADING,
+    _LEAN_STATE_EVIDENCE_HEADING,
+    _build_anchor_index,
+    _build_recovery_footer,
+    _lean_recovery_stub,
+    _summarize_tool_result,
 )
 
 
@@ -78,6 +83,74 @@ SUMMARY_BODY = (
 
 
 class TestLeanSingleAuxiliaryCall:
+    def test_anchor_index_preserves_absolute_and_relative_paths(self):
+        index = _build_anchor_index([
+            {
+                "role": "user",
+                "content": "Compare /srv/holly/omega/config.yaml with agent/foo.py",
+            }
+        ])
+        assert "/srv/holly/omega/config.yaml" in index
+        assert "agent/foo.py" in index
+
+    def test_generic_tool_summary_preserves_state_preview(self):
+        summary = _summarize_tool_result(
+            "custom_status_probe", '{"scope":"blue"}',
+            "noise\nStatus: migration=paused; pid=48127; resume only after checksum 9f31b7.",
+        )
+        assert "state: Status: migration=paused; pid=48127; resume only after checksum 9f31b7." in summary
+
+    def test_state_evidence_survives_sampling_and_terminal_prune(self):
+        terminal = _summarize_tool_result(
+            "terminal",
+            '{"command":"inspect-step-90"}',
+            "migration=paused; pid=48127; resume only after checksum 9f31b7.\n" + ("x" * 6_000),
+        )
+        turns = [
+            {"role": "user", "content": "Initial setting: retry count is 7."},
+            *(
+                {"role": "assistant", "content": "noise " * 1_000}
+                for _ in range(30)
+            ),
+            {"role": "user", "content": "Correction: supersede retry count 7; corrected retry count is exactly 3."},
+            {"role": "user", "content": "Active task remains: verify glacier checksum 9f31b7."},
+            {"role": "tool", "tool_call_id": "tc90", "content": terminal},
+        ]
+        c = _mk_compressor()
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_llm_response(SUMMARY_BODY),
+        ) as mock_call:
+            summary = c._generate_summary(turns)
+        assert mock_call.call_count == 1
+        assert _LEAN_STATE_EVIDENCE_HEADING in summary
+        assert "Initial setting: retry count is 7." in summary
+        assert "corrected retry count is exactly 3." in summary
+        assert "verify glacier checksum 9f31b7" in summary
+        assert "migration=paused; pid=48127" in summary
+
+    def test_state_evidence_is_carried_and_rebuilt_on_later_compaction(self):
+        c = _mk_compressor()
+        c._previous_summary = (
+            SUMMARY_BODY + "\n\n" + _LEAN_STATE_EVIDENCE_HEADING
+            + "\n- [user] Constraint: keep region eu-west-3."
+        )
+        model_body = (
+            SUMMARY_BODY + "\n\n" + _LEAN_STATE_EVIDENCE_HEADING
+            + "\n- [user] Model-invented state must not survive."
+        )
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_llm_response(model_body),
+        ):
+            summary = c._generate_summary([
+                {"role": "user", "content": "Correction: region is now eu-central-2."},
+            ])
+        assert summary.count(_LEAN_STATE_EVIDENCE_HEADING) == 1
+        assert "keep region eu-west-3" in summary
+        assert "region is now eu-central-2" in summary
+        assert "Model-invented state" not in summary
+
     def test_exactly_one_call_llm_per_lean_attempt(self):
         c = _mk_compressor()
         turns = _big_region()
@@ -115,6 +188,22 @@ class TestLeanSingleAuxiliaryCall:
         assert _LEAN_SESSION_LOG_HEADING in prompt
         # The digest HARD RULES carried over into the single request.
         assert "PRESERVE EXACTLY" in prompt
+
+    def test_recovery_hints_use_search_mode_not_session_read_mode(self):
+        footer = _build_recovery_footer("sess-lean-1call", 5)
+        tool_stub = _lean_recovery_stub("terminal", 1_234, "sess-lean-1call")
+
+        assert "session_id=" not in footer
+        assert "session_id=" not in tool_stub
+        assert "exact quoted phrase or 2–4 distinctive anchors" in footer
+        assert "anchor1 anchor2" in footer
+        assert "anchor1 OR anchor2" in footer
+        assert "Only if that result is empty or weak" in footer
+        assert "scope='lineage'" in footer
+        assert "role_filter='tool'" in tool_stub
+        assert "exact quoted phrase or 2-4 distinctive AND anchors" in tool_stub
+        assert "scope='lineage'" in tool_stub
+        assert "retry once with OR only if the result is empty or weak" in tool_stub
 
     def test_anchor_index_and_recovery_footer_present(self):
         c = _mk_compressor()

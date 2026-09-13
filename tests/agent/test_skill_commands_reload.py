@@ -2,9 +2,8 @@
 
 Covers the helper that powers ``/reload-skills`` (CLI + gateway slash command).
 The helper rescans the skills directory and returns a diff of what changed.
-It does NOT invalidate the skills system-prompt cache — skills are invoked
-at runtime via ``/skill-name``, ``skills_list``, or ``skill_view`` and don't
-need to live in the system prompt.
+It clears the in-process rendered skill index while preserving the disk
+snapshot and the provider's stable prefix.
 
 ``added`` and ``removed`` are lists of ``{"name": str, "description": str}``
 dicts. Descriptions are truncated to 60 chars.
@@ -57,6 +56,9 @@ def hermes_home(monkeypatch):
     monkeypatch.setattr(_st, "SKILLS_DIR", home / "skills", raising=False)
     # Reset the in-process slash-command cache so each test starts from zero.
     monkeypatch.setattr(_sc, "_skill_commands", {}, raising=False)
+    monkeypatch.setattr(_sc, "_skill_commands_platform", None, raising=False)
+    monkeypatch.setattr(_sc, "_skill_commands_home", None, raising=False)
+    monkeypatch.setattr(_sc, "_skill_commands_manifest", None, raising=False)
 
     yield home
 
@@ -109,3 +111,11 @@ class TestReloadSkillsHelper:
             "prompt cache snapshot should be preserved — skills don't live "
             "in the system prompt so there's no reason to invalidate it"
         )
+
+    def test_get_commands_detects_added_skill_without_manual_reload(self, hermes_home):
+        from agent.skill_commands import get_skill_commands
+
+        assert get_skill_commands() == {}
+        _write_skill(hermes_home / "skills", "arrived", "newly installed")
+
+        assert get_skill_commands()["/arrived"]["description"] == "newly installed"

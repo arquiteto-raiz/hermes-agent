@@ -45,6 +45,22 @@ def _tool_name(tool: Any) -> str:
     return str(fn["name"]) if isinstance(fn, dict) and fn.get("name") else str(tool.get("name", ""))
 
 
+def _inspection_toolsets(config: dict, platform: str) -> List[str]:
+    """Resolve the same base toolsets a fresh CLI/TUI/Desktop session uses."""
+    from hermes_cli.tools_config import _get_platform_tools
+
+    if platform not in {"desktop", "tui"}:
+        return sorted(_get_platform_tools(config, platform))
+    surface = {"project", "desktop_ui"} if platform == "desktop" else {"project"}
+    try:
+        from agent.coding_context import coding_selection
+        if (selection := coding_selection(platform=platform)) is not None:
+            return sorted(set(selection) | surface)
+    except Exception:
+        pass
+    return sorted(_get_platform_tools(config, "cli") | surface)
+
+
 def _build_inspection_agent(platform: str) -> Any:
     """Offline AIAgent for prompt inspection: dummy ``api_key`` + ``base_url`` force the
     direct-construction path (no provider auto-detection, no network); toolsets resolve the way
@@ -52,7 +68,6 @@ def _build_inspection_agent(platform: str) -> Any:
     """
     from run_agent import AIAgent
     from hermes_cli.config import load_config
-    from hermes_cli.tools_config import _get_platform_tools
     from agent.skill_utils import parse_config_string_list
 
     cfg = load_config()
@@ -61,7 +76,7 @@ def _build_inspection_agent(platform: str) -> Any:
     return AIAgent(
         model=model_cfg.get("default") or model_cfg.get("model") or "",
         api_key="inspect-only", base_url="https://openrouter.ai/api/v1", quiet_mode=True, save_trajectories=False,
-        platform=platform, enabled_toolsets=sorted(_get_platform_tools(cfg, platform)),
+        platform=platform, enabled_toolsets=_inspection_toolsets(cfg, platform),
         disabled_toolsets=parse_config_string_list(agent_cfg.get("disabled_toolsets")) or None,
     )
 
@@ -200,9 +215,11 @@ def render_breakdown(data: Dict[str, Any]) -> str:
     tools = data["tools"]
     lines: List[str] = [
         f"Prompt-size breakdown (platform={data['platform']}, model={data['model'] or 'unset'})", "",
-        f"  System prompt total : {sp['bytes']:>8,} B  ({_fmt_kb(sp['bytes'])}, {sp['chars']:,} chars)", "",
-        "  Major blocks:",
+        f"  System prompt total : {sp['bytes']:>8,} B  ({_fmt_kb(sp['bytes'])}, {sp['chars']:,} chars)",
     ]
+    if data["platform"] == "desktop":
+        lines.append("  Active-session authority: use /context all for served tools, skills, and live MCP state.")
+    lines += ["", "  Major blocks:"]
     for label, key in (("skills index", "skills_index"), ("memory", "memory"), ("user profile", "user_profile")):
         byts = data[key]["bytes"]
         lines.append(f"    {label:<19}: {byts:>8,} B  ({_fmt_kb(byts)})")

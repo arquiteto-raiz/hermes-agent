@@ -10,6 +10,8 @@ No LLM calls — every shape returns actual DB messages.
 
 import json
 import logging
+import re
+from itertools import combinations
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Union
 
@@ -38,6 +40,20 @@ _COMPACTION_PREFIXES = ("[CONTEXT COMPACTION", "[CONTEXT SUMMARY]:")
 # carrying its transcript forward — unlike compression continuations and live delegation
 # children. The store's boundary set, so the two cannot drift.
 _FRESH_RESET_END_REASONS = _BOUNDARY_END_REASONS
+_SIMPLE_LINEAGE_OR_ATOM = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _simple_lineage_or_pairs(query: str) -> list[tuple[str, str]]:
+    """Return bounded AND pairs for plain 2–4 OR atoms safe under the FTS sanitizer.
+
+    Dots and hyphens are supported because the shared sanitizer quotes them. Other
+    punctuation (notably ``@:/+``) stays out: it has FTS operator semantics unless
+    quoted, and quoted behavior for those identifier shapes is not regression-pinned.
+    """
+    atoms = re.split(r"\s+OR\s+", query.strip(), flags=re.IGNORECASE)
+    if not 2 <= len(atoms) <= 4 or not all(_SIMPLE_LINEAGE_OR_ATOM.fullmatch(atom) for atom in atoms):
+        return []
+    return list(combinations(atoms, 2))
 
 
 def _quiet(fn, default, msg, *log_args, with_exc: bool = False):
@@ -259,20 +275,54 @@ def _hydrate_hit(db, lineage_root: str, match_info: Dict[str, Any], result_detai
 
 
 def _discover(db, query: str, role_filter: Optional[List[str]], limit: int, sort: Optional[str],
-              detail: str, current_session_id: str = None, link_profile: str = None) -> str:
+              detail: str, current_session_id: str = None, link_profile: str = None,
+              scope: str = None) -> str:
     """Discovery shape: FTS5 plus adaptive or full result hydration."""
+    lineage_scope = scope == "lineage"
+    if lineage_scope and not current_session_id:
+        return tool_error("scope='lineage' requires an active current session", success=False)
     current_lineage_root = _resolve_lineage(db, current_session_id) if current_session_id else None
-    title_result = _title_match_result(db, query, current_lineage_root)
+    scoped_session_ids = db.get_compression_lineage(current_session_id) if lineage_scope else None
+    compacted_only_session_ids = (
+        [sid for sid in scoped_session_ids if not _session_left_live_context(db, sid)]
+        if lineage_scope else None
+    )
+    title_result = None if lineage_scope else _title_match_result(db, query, current_lineage_root)
+    raw_limit = 6 if lineage_scope else _DISCOVER_SCAN_LIMIT
     raw_results, err = _loud(lambda: db.search_messages(
         query=query, role_filter=role_filter or ["user", "assistant"],
-        exclude_sources=list(_HIDDEN_SESSION_SOURCES), limit=_DISCOVER_SCAN_LIMIT, offset=0, sort=sort,
-        fields=_DISCOVER_SEARCH_FIELDS), "FTS5 search failed: %s", "Search failed")
+        exclude_sources=list(_HIDDEN_SESSION_SOURCES), limit=raw_limit, offset=0, sort=sort,
+        fields=_DISCOVER_SEARCH_FIELDS, session_ids=scoped_session_ids,
+        compacted_only_session_ids=compacted_only_session_ids), "FTS5 search failed: %s", "Search failed")
     if err:
         return err
     # Demote cron rows below interactive ones BEFORE dedup so a high-volume cron corpus
     # can't starve the user's own sessions out of the top `limit`; stable sort keeps BM25
     # order within each class.
     raw_results = sorted(raw_results, key=lambda r: (r.get("source") or "") in _DEMOTED_SESSION_SOURCES)
+    pair_hits: List[Dict[str, Any]] = []
+    if lineage_scope:
+        pair_limit = min(limit, 3)
+        for left, right in _simple_lineage_or_pairs(query):
+            pair_rows, pair_err = _loud(lambda: db.search_messages(
+                query=f"{left} {right}", role_filter=role_filter or ["user", "assistant"],
+                # Broad OR retries use a stable historical bookend when the caller
+                # did not request an order. Explicit sort remains authoritative.
+                exclude_sources=list(_HIDDEN_SESSION_SOURCES), limit=1, offset=0, sort=sort or "oldest",
+                fields=_DISCOVER_SEARCH_FIELDS, session_ids=scoped_session_ids,
+                compacted_only_session_ids=compacted_only_session_ids),
+                "FTS5 pair search failed: %s", "Pair search failed")
+            if pair_err:
+                continue
+            for row in pair_rows:
+                if not (_session_left_live_context(db, row["session_id"]) or _is_compacted_message(db, row.get("id"))):
+                    continue
+                if any(hit.get("id") == row.get("id") for hit in pair_hits):
+                    continue
+                pair_hits.append(row)
+                break
+            if len(pair_hits) >= pair_limit:
+                break
     # See #19434.
     if not raw_results and not title_result:
         return _discover_payload(db, query, detail, [], message=(
@@ -280,6 +330,8 @@ def _discover(db, query: str, role_filter: Optional[List[str]], limit: int, sort
             "broaden with OR (`alpha OR beta`), exact-match with quoted "
             "phrases, exclude with NOT, or prefix-match with `deploy*`."))
     seen_sessions: Dict[str, Dict[str, Any]] = {}
+    scoped_hits: List[Dict[str, Any]] = []
+    scoped_hit_ids: set[Any] = set()
     results = [title_result] if title_result else []
     if title_result and (title_lineage := title_result.pop("_lineage_root", None)):
         seen_sessions[title_lineage] = {"_title_only": True}
@@ -288,7 +340,16 @@ def _discover(db, query: str, role_filter: Optional[List[str]], limit: int, sort
     # Current-lineage hits are skipped UNLESS the transcript left live context
     # (compression-ended, /new-reset predecessor, or an in-place compacted row on the
     # SAME session); a live delegation child (end_reason=None) stays excluded.
-    for r in raw_results:
+    for r in [*pair_hits, *raw_results]:
+        if lineage_scope:
+            raw_sid = r["session_id"]
+            if (r.get("id") not in scoped_hit_ids and
+                    (_session_left_live_context(db, raw_sid) or _is_compacted_message(db, r.get("id")))):
+                scoped_hits.append({**r, "_lineage_root": _resolve_lineage(db, raw_sid)})
+                scoped_hit_ids.add(r.get("id"))
+            if len(scoped_hits) >= min(limit, 3):
+                break
+            continue
         if len(seen_sessions) >= limit:
             break
         raw_sid, resolved_sid = r["session_id"], _resolve_lineage(db, r["session_id"])
@@ -316,9 +377,16 @@ def _discover(db, query: str, role_filter: Optional[List[str]], limit: int, sort
         entry = _hydrate_hit(db, lineage_root, match_info, "full" if detail == "full" or not results else "compact")
         if entry is not None:
             results.append(entry)
+    for match_info in scoped_hits:
+        entry = _hydrate_hit(db, match_info["_lineage_root"], match_info, "full")
+        if entry is not None:
+            results.append(entry)
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], link_profile)
-    return _discover_payload(db, query, detail, results, sessions_searched=len(seen_sessions), link_hint=(
+    return _discover_payload(
+        db, query, detail, results,
+        sessions_searched=len(scoped_hits) if lineage_scope else len(seen_sessions),
+        **({"scope": "lineage"} if lineage_scope else {}), link_hint=(
         "When referring the user to a session, write its `link` value "
         "verbatim inline mid-sentence (it renders as a titled link) — never "
         "as markdown, in backticks, on its own line, or next to the "
@@ -470,7 +538,7 @@ def _scroll(db, session_id: str, around_message_id: int, window: int = 5,
 
 
 def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
-              around_message_id, window, sort, profile, detail, owned_dbs) -> str:
+              around_message_id, window, sort, profile, detail, scope, owned_dbs) -> str:
     """Mode dispatch (see module docstring); scroll wins when an anchor is set.
     Profile DBs opened here are appended to *owned_dbs* for the caller to close."""
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
@@ -502,12 +570,14 @@ def _dispatch(query, role_filter, limit, db, current_session_id, session_id,
         db=db, query=query.strip(), limit=limit, sort=sort_norm if sort_norm in ("newest", "oldest") else None,
         role_filter=([r.strip() for r in role_filter.split(",") if r.strip()] or None) if isinstance(role_filter, str) else None,
         detail="full" if isinstance(detail, str) and detail.strip().lower() == "full" else "adaptive",
-        current_session_id=current_session_id, link_profile=profile)
+        current_session_id=current_session_id, link_profile=profile,
+        scope="lineage" if isinstance(scope, str) and scope.strip().lower() == "lineage" else None)
 
 
 def session_search(query: str = "", role_filter: str = None, limit: int = 3, db=None,
                    current_session_id: str = None, session_id: str = None, around_message_id: int = None,
-                   window: int = 5, sort: str = None, profile: str = None, detail: str = "adaptive") -> str:
+                   window: int = 5, sort: str = None, profile: str = None, detail: str = "adaptive",
+                   scope: str = None) -> str:
     """Run session search, closing DBs opened here. Positional order is frozen for old callers."""
     from hermes_state import format_session_db_unavailable
     from hermes_state_registry import acquire, release_or_close
@@ -519,7 +589,7 @@ def session_search(query: str = "", role_filter: str = None, limit: int = 3, db=
         owned_dbs.append(db)
     try:
         return _dispatch(query, role_filter, limit, db, current_session_id, session_id,
-                         around_message_id, window, sort, profile, detail, owned_dbs)
+                         around_message_id, window, sort, profile, detail, scope, owned_dbs)
     finally:
         for owned_db in reversed(owned_dbs):
             _quiet(lambda: release_or_close(owned_db), None, "Failed to close session_search SessionDB")
@@ -592,6 +662,15 @@ SESSION_SEARCH_SCHEMA = {
                 ),
                 "default": "adaptive",
             },
+            "scope": {
+                "type": "string",
+                "enum": ["lineage"],
+                "description": (
+                    "Discovery shape only. 'lineage' searches compacted history in the active "
+                    "conversation's compression lineage and returns up to three fully hydrated "
+                    "matching windows. Requires an active current session."
+                ),
+            },
             "session_id": {
                 "type": "string",
                 "description": (
@@ -648,7 +727,7 @@ registry.register(
     schema=SESSION_SEARCH_SCHEMA,
     handler=lambda args, **kw: session_search(
         query=args.get("query") or "", limit=args.get("limit", 3), window=args.get("window", 5),
-        detail=args.get("detail", "adaptive"), db=kw.get("db"), current_session_id=kw.get("current_session_id"),
+        detail=args.get("detail", "adaptive"), scope=args.get("scope"), db=kw.get("db"), current_session_id=kw.get("current_session_id"),
         **{k: args.get(k) for k in ("role_filter", "session_id", "around_message_id", "sort", "profile")}),
     check_fn=check_session_search_requirements,
     emoji="🔍")

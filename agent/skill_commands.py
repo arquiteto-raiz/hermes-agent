@@ -17,7 +17,8 @@ logger = logging.getLogger(__name__)
 _skill_commands: Dict[str, Dict[str, Any]] = {}
 _skill_commands_platform: Optional[str] = None
 _skill_commands_home: Optional[str] = None
-# Guards the (map, platform-tag, home-tag) triple so publication and the
+_skill_commands_manifest: Optional[Dict[str, Dict[str, list[int]]]] = None
+# Guards the map and its platform/home/manifest tags so publication and the
 # freshness lookup always see a consistent snapshot. Scanning stays outside.
 _publish_lock = threading.Lock()
 _SKILL_INVALID_CHARS = re.compile(r"[^a-z0-9-]")
@@ -147,6 +148,22 @@ def _resolve_skill_commands_home() -> str:
     """
     from hermes_constants import get_hermes_home
     return str(get_hermes_home())
+
+
+def skills_source_manifest() -> Dict[str, Dict[str, list[int]]]:
+    """Cheap content-free stamp of every skill source visible to this turn."""
+    from agent.prompt_builder import _build_skills_manifest
+    from agent.skill_utils import get_external_skills_dirs, get_project_skills_dirs
+    from tools.skills_tool import _skills_dir
+
+    roots = [*get_project_skills_dirs(), _skills_dir(), *get_external_skills_dirs()]
+    return {str(root): _build_skills_manifest(root) for root in dict.fromkeys(roots)}
+
+
+def published_skills_source_manifest() -> Optional[Dict[str, Dict[str, list[int]]]]:
+    """Last manifest published with the command map, if any."""
+    with _publish_lock:
+        return _skill_commands_manifest
 
 
 def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
@@ -360,14 +377,15 @@ def _scan_skill_md(skill_md: Path, disabled: set, seen_names: set, commands: Dic
                          "skill_md_path": str(skill_md), "skill_dir": str(skill_md.parent)}
 
 
-def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
+def scan_skill_commands(manifest: Optional[Dict[str, Dict[str, list[int]]]] = None) -> Dict[str, Dict[str, Any]]:
     """Scan skill dirs and return {"/skill-name": {name, description, skill_md_path, skill_dir}}.
     Builds a local map and publishes once at the end: writing straight into the
     global exposed partial results to overlapping scans, which then logged
     bogus "already claimed" collisions against their own incumbents."""
-    global _skill_commands, _skill_commands_platform, _skill_commands_home
+    global _skill_commands, _skill_commands_platform, _skill_commands_home, _skill_commands_manifest
     platform = _resolve_skill_commands_platform()
     home = _resolve_skill_commands_home()
+    manifest = skills_source_manifest() if manifest is None else manifest
     # Build into a local map and publish once, at the end. Writing straight into the global made a scan's
     # partial results visible to everything else in the process: a second, overlapping scan deduped against
     # its own (empty) ``seen_names`` but collided against the first scan's already- published slugs, logging
@@ -410,14 +428,13 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
         _skill_commands = commands
         _skill_commands_platform = platform
         _skill_commands_home = home
+        _skill_commands_manifest = manifest
     return commands
 
 
 def get_skill_commands() -> Dict[str, Dict[str, Any]]:
-    """Return the current skill commands mapping (scan first if empty). Rescans
-    when the platform scope (one gateway serving Telegram and Discord) or the
-    active profile's home (Desktop profile switch) changes, so each sees its
-    own ``platform_disabled`` / ``external_dirs`` view.
+    """Return the current skill commands mapping. Automatic manifest discovery
+    is owned by the rate-limited turn runner; this hot path only switches scope.
 
     See #14536, #88023.
     """
@@ -447,16 +464,34 @@ def command_snapshot(cmds: Dict[str, Dict[str, Any]]) -> Dict[str, str]:
     return {key.lstrip("/"): (info or {}).get("description") or "" for key, info in cmds.items()}
 
 
-def reload_skills() -> Dict[str, Any]:
+def reload_skills(manifest: Optional[Dict[str, Dict[str, list[int]]]] = None) -> Dict[str, Any]:
     """Re-scan skill dirs and return a diff of the slash-command map (``added``
     / ``removed`` / ``unchanged`` / ``total`` / ``commands``; descriptions are the
-    full frontmatter field). Does NOT invalidate the skills system-prompt cache:
-    skills are called by name, so ``/reload-skills`` costs no cache reset."""
+    full frontmatter field). Clears only the local rendered-index cache; the
+    provider's stable prompt prefix and the disk snapshot remain intact."""
     before = command_snapshot(_skill_commands)
-    new_commands = scan_skill_commands()
+    new_commands = scan_skill_commands(manifest)
+    from agent.prompt_builder import clear_skills_system_prompt_cache
+    clear_skills_system_prompt_cache(clear_snapshot=False)
     result = diff_command_snapshots(before, command_snapshot(new_commands))
     result["commands"] = len(new_commands)
     return result
+
+
+def build_skills_reload_note(result: Dict[str, Any], label: str = "USER INITIATED SKILLS RELOAD") -> str:
+    """Model-facing one-shot diff used by manual and automatic reloads."""
+    added, removed = result.get("added", []), result.get("removed", [])
+    if not added and not removed:
+        return ""
+    lines = [f"[{label}:"]
+    for header, items in (("Added Skills:", added), ("Removed Skills:", removed)):
+        if items:
+            lines += ["", header]
+            lines += [
+                f"    - {item.get('name', '')}: {item.get('description', '')}".rstrip(": ")
+                for item in items
+            ]
+    return "\n".join([*lines, "", "Use skills_list to see the updated catalog.]"])
 
 
 def resolve_skill_command_key(command: str) -> Optional[str]:

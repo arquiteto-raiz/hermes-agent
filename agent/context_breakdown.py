@@ -29,6 +29,7 @@ _FREE_GLYPH = "·"
 _GRID_COLUMNS = 20
 _GRID_ROWS = 5  # 100 cells → 1 cell per percent of the context window
 _DETAILS_TABLE_LIMIT = 15  # display cap only; the underlying data keeps everything
+_FIXED_OVERHEAD_WARN_RATIO = 0.20
 
 
 def _chars_to_tokens(text: str) -> int:
@@ -100,15 +101,34 @@ def context_display_source(compressor: Any) -> str:
     return "local_estimate" if isinstance(real, (int, float)) and shown > 0 and shown != real else "provider_usage"
 
 
+def _context_capacity_fields(compressor: Any) -> Dict[str, int]:
+    """Raw and effective input capacities for display, never compressor authority."""
+    context_max = int(getattr(compressor, "context_length", 0) or 0) if compressor else 0
+    raw_reserved = getattr(compressor, "max_tokens", 0) if compressor else 0
+    output_reserved = int(raw_reserved) if isinstance(raw_reserved, int) and raw_reserved > 0 else 0
+    input_capacity = max(0, context_max - output_reserved)
+    raw_trigger = getattr(compressor, "threshold_tokens", 0) if compressor else 0
+    compression_trigger = int(raw_trigger) if isinstance(raw_trigger, int) and raw_trigger > 0 else 0
+    safe_input_limit = min(input_capacity, compression_trigger) if compression_trigger else input_capacity
+    return {
+        "context_max": context_max,
+        "output_reserved": output_reserved,
+        "input_capacity": input_capacity,
+        "safe_input_limit": safe_input_limit,
+        "effective_context_max": safe_input_limit or context_max,
+    }
+
+
 def context_usage_fields(compressor: Any) -> Dict[str, Any]:
     """Current occupancy only; lifetime throughput is never a context fallback."""
     used = max(0, getattr(compressor, "last_prompt_tokens", 0) or 0)
-    maximum = getattr(compressor, "context_length", 0) or 0
-    if not used or not maximum:
+    capacities = _context_capacity_fields(compressor)
+    effective_max = capacities["effective_context_max"]
+    if not used or not effective_max:
         return {}
     source = context_display_source(compressor)
-    return {"context_used": used, "context_max": maximum,
-            "context_percent": max(0, min(100, round(used / maximum * 100))),
+    return {"context_used": used, **capacities,
+            "context_percent": max(0, min(100, round(used / effective_max * 100))),
             "context_source": source, "context_estimated": source != "provider_usage"}
 
 
@@ -121,10 +141,11 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[List[dict]]
     messages = messages or []
     parts = build_system_prompt_parts(agent)
     stable = parts.get("stable", "") or ""
-    skills_index = _skills_block(stable)
+    volatile = parts.get("volatile", "") or ""
+    skills_index = _skills_block(volatile) or _skills_block(stable)
     memory_block, user_block = _memory_blocks(agent)
     system_prompt_text = _join(
-        _strip_blocks(stable, skills_index), _strip_blocks(parts.get("volatile", "") or "", memory_block, user_block)
+        _strip_blocks(stable, skills_index), _strip_blocks(volatile, skills_index, memory_block, user_block)
     )
     builtin_tools, mcp_tools, subagent_tools = _split_tools(list(getattr(agent, "tools", None) or []))
     tokens_by_id = {
@@ -140,7 +161,15 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[List[dict]]
     estimated_total = sum(tokens_by_id.values())
 
     comp = getattr(agent, "context_compressor", None)
-    context_max = int(getattr(comp, "context_length", 0) or 0) if comp else 0
+    capacities = _context_capacity_fields(comp)
+    context_max = capacities["context_max"]
+    output_reserved = capacities["output_reserved"]
+    input_capacity = capacities["input_capacity"]
+    fixed_overhead = estimated_total - tokens_by_id["conversation"]
+    safe_input_limit = capacities["safe_input_limit"]
+    effective_context_max = capacities["effective_context_max"]
+    safety_headroom = max(0, input_capacity - safe_input_limit)
+    conversation_capacity = max(0, safe_input_limit - fixed_overhead)
     # Usage-anchored figure (provider-exact tokens of a response + delta of what was
     # appended since) beats last_prompt_tokens (lags) and the heuristic. Prefer the
     # turn-base anchor: on reasoning models later same-turn responses inflate
@@ -169,11 +198,21 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[List[dict]]
             if tokens_by_id[category_id] > 0
         ],
         "context_max": context_max,
-        "context_percent": max(0, min(100, round(context_used / context_max * 100))) if context_max else 0,
+        "effective_context_max": effective_context_max,
+        "context_percent": max(0, min(100, round(context_used / effective_context_max * 100))) if effective_context_max else 0,
         "context_used": context_used,
         "context_source": source,
         "context_estimated": source != "provider_usage",
         "estimated_total": estimated_total,
+        "output_reserved": output_reserved,
+        "input_capacity": input_capacity,
+        "fixed_overhead": fixed_overhead,
+        "safe_input_limit": safe_input_limit,
+        "safety_headroom": safety_headroom,
+        "conversation_capacity": conversation_capacity,
+        "fixed_overhead_warning": bool(
+            safe_input_limit and fixed_overhead / safe_input_limit >= _FIXED_OVERHEAD_WARN_RATIO
+        ),
         "model": getattr(agent, "model", "") or "",
     }
 
@@ -187,7 +226,8 @@ def compute_context_details(agent: Any) -> Dict[str, Any]:
     from hermes_cli.prompt_size import _compute_skills_breakdown, _compute_toolsets_breakdown
     from agent.system_prompt import build_system_prompt_parts
 
-    skills_block = _skills_block(build_system_prompt_parts(agent).get("stable", "") or "")
+    parts = build_system_prompt_parts(agent)
+    skills_block = _skills_block(parts.get("volatile", "") or "") or _skills_block(parts.get("stable", "") or "")
     tools = list(getattr(agent, "tools", None) or [])
     return {
         "skills": [
@@ -217,7 +257,7 @@ def compute_context_details(agent: Any) -> Dict[str, Any]:
 def render_context_grid(payload: Dict[str, Any]) -> List[str]:
     """Glyph grid: 100 cells, one per percent of the context window; categories
     fill in declaration order, the remainder is free space."""
-    context_max = int(payload.get("context_max") or 0)
+    context_max = int(payload.get("effective_context_max") or payload.get("context_max") or 0)
     total_cells = _GRID_COLUMNS * _GRID_ROWS
     cells: List[str] = []
     if context_max > 0:
@@ -234,7 +274,7 @@ def render_context_grid(payload: Dict[str, Any]) -> List[str]:
 def render_context_category_lines(payload: Dict[str, Any]) -> List[str]:
     """Render the 'Estimated usage by category' table as plain-text lines."""
     categories = payload.get("categories") or []
-    context_max = int(payload.get("context_max") or 0)
+    context_max = int(payload.get("effective_context_max") or payload.get("context_max") or 0)
     estimated_total = int(payload.get("estimated_total") or 0)
     denom = context_max or estimated_total
 
@@ -295,16 +335,31 @@ def render_context_breakdown_lines(
     lines: List[str] = [*render_context_grid(payload), ""] if grid else []
     lines.extend(render_context_category_lines(payload))
 
-    context_max = int(payload.get("context_max") or 0)
-    if context_max > 0:
+    effective_context_max = int(payload.get("effective_context_max") or payload.get("context_max") or 0)
+    if effective_context_max > 0:
         used, pct = int(payload.get("context_used") or 0), int(payload.get("context_percent") or 0)
         mark = "~" if payload.get("context_estimated") else ""
-        lines.extend(["", f"Context window: {mark}{used:,} / {context_max:,} tokens ({mark}{pct}%)"])
+        lines.extend(["", f"Effective input: {mark}{used:,} / {effective_context_max:,} tokens ({mark}{pct}%)"])
         source = payload.get("context_source")
         if source:
             labels = {"local_estimate": "local estimate", "provider_usage": "provider usage",
                       "provider_usage_plus_estimate": "provider usage + estimated new messages"}
             lines.append(f"Source: {labels.get(source, source)}; category counts are local estimates.")
+        input_capacity = int(payload.get("input_capacity") or 0)
+        safe_input_limit = int(payload.get("safe_input_limit") or 0)
+        fixed_overhead = int(payload.get("fixed_overhead") or 0)
+        if input_capacity:
+            lines.append(
+                f"Raw input capacity: {input_capacity:,} tokens "
+                f"({int(payload.get('context_max') or 0):,} window − {int(payload.get('output_reserved') or 0):,} output reserve); "
+                f"compression headroom: {int(payload.get('safety_headroom') or 0):,}."
+            )
+            lines.append(
+                f"Fixed prompt/tools: ~{fixed_overhead:,} tokens; "
+                f"conversation budget before compaction: ~{int(payload.get('conversation_capacity') or 0):,}."
+            )
+            if payload.get("fixed_overhead_warning"):
+                lines.append("⚠ Fixed prompt/tool overhead consumes at least 20% of the safe input budget.")
 
     if details is None:
         lines.extend(["", "Use /context all for per-skill and per-toolset costs."])

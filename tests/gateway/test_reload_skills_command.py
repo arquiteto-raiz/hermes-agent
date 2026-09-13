@@ -138,3 +138,90 @@ async def test_reload_skills_handler_queues_note_on_diff(monkeypatch):
     assert "    - gamma: Old removed skill" in note
 
 
+def test_turn_refreshes_changed_skill_manifest_and_queues_diff(monkeypatch):
+    import agent.skill_commands as skill_commands_mod
+    import agent.system_prompt as system_prompt_mod
+    from gateway.run_turn_runner import TurnRunner
+
+    result = {
+        "added": [{"name": "fresh", "description": "Fresh skill"}],
+        "removed": [],
+        "unchanged": [],
+        "total": 1,
+        "commands": 1,
+    }
+    monkeypatch.setattr(skill_commands_mod, "skills_source_manifest", lambda: {"skills": {"fresh/SKILL.md": [2, 3]}})
+    reloaded = []
+    monkeypatch.setattr(skill_commands_mod, "reload_skills", lambda manifest=None: reloaded.append(manifest) or result)
+    invalidated = []
+    monkeypatch.setattr(system_prompt_mod, "invalidate_system_prompt", invalidated.append)
+
+    runner = SimpleNamespace(_skills_source_manifests={
+        ("skills",): {"skills": {"old/SKILL.md": [1, 2]}},
+    })
+    ctx = SimpleNamespace(session_key="desktop:one")
+    turn = TurnRunner(runner, ctx)
+    agent = SimpleNamespace()
+
+    turn._refresh_skills_for_turn(agent)
+
+    assert invalidated == [agent]
+    assert reloaded == [{"skills": {"fresh/SKILL.md": [2, 3]}}]
+    note = runner._pending_skills_reload_notes[ctx.session_key]
+    assert note.startswith("[AUTOMATIC SKILLS RELOAD:")
+    assert "    - fresh: Fresh skill" in note
+
+
+def test_auto_skill_manifest_check_is_coalesced_and_detects_later_change(monkeypatch):
+    import agent.skill_commands as skill_commands_mod
+    import agent.system_prompt as system_prompt_mod
+    import gateway.run_turn_runner as turn_runner_mod
+    from gateway.run_turn_runner import TurnRunner
+
+    stale = {"skills": {"old/SKILL.md": [1, 2]}}
+    fresh = {"skills": {"fresh/SKILL.md": [2, 3]}}
+    manifests, reloaded, now, manifest_calls = [stale, fresh], [], [100.0], []
+
+    def source_manifest():
+        manifest_calls.append(True)
+        return manifests.pop(0)
+
+    monkeypatch.setattr(skill_commands_mod, "skills_source_manifest", source_manifest)
+    monkeypatch.setattr(skill_commands_mod, "reload_skills", lambda manifest=None: reloaded.append(manifest) or {
+        "added": [{"name": "fresh", "description": "Fresh skill"}], "removed": [], "unchanged": [], "total": 1,
+    })
+    monkeypatch.setattr(system_prompt_mod, "invalidate_system_prompt", lambda agent: None)
+    monkeypatch.setattr(turn_runner_mod.time, "monotonic", lambda: now[0])
+    runner = SimpleNamespace(_skills_source_manifests={("skills",): stale})
+    turn = TurnRunner(runner, SimpleNamespace(session_key="desktop:one"))
+    agent = SimpleNamespace()
+
+    turn._refresh_skills_for_turn(agent)
+    turn._refresh_skills_for_turn(agent)
+    now[0] += 30.0
+    turn._refresh_skills_for_turn(agent)
+
+    assert reloaded == [fresh]
+    assert len(manifest_calls) == 2
+
+
+def test_auto_skill_manifest_first_check_compares_published_snapshot(monkeypatch):
+    import agent.skill_commands as skill_commands_mod
+    import agent.system_prompt as system_prompt_mod
+    from gateway.run_turn_runner import TurnRunner
+
+    stale = {"skills": {"old/SKILL.md": [1, 2]}}
+    fresh = {"skills": {"fresh/SKILL.md": [2, 3]}}
+    reloaded = []
+    monkeypatch.setattr(skill_commands_mod, "skills_source_manifest", lambda: fresh)
+    monkeypatch.setattr(skill_commands_mod, "published_skills_source_manifest", lambda: stale)
+    monkeypatch.setattr(skill_commands_mod, "reload_skills", lambda manifest=None: reloaded.append(manifest) or {
+        "added": [{"name": "fresh", "description": "Fresh skill"}], "removed": [], "unchanged": [], "total": 1,
+    })
+    monkeypatch.setattr(system_prompt_mod, "invalidate_system_prompt", lambda agent: None)
+    runner = SimpleNamespace()
+    turn = TurnRunner(runner, SimpleNamespace(session_key="desktop:one"))
+
+    turn._refresh_skills_for_turn(SimpleNamespace())
+
+    assert reloaded == [fresh]

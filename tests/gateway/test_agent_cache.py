@@ -126,6 +126,15 @@ class TestAgentConfigSignature:
         )
         assert sig1 != sig2
 
+    def test_max_tokens_change_busts_cache(self):
+        from gateway.run import GatewayRunner
+
+        small = {"api_key": "k", "base_url": "u", "provider": "p", "max_tokens": 4_096}
+        large = {**small, "max_tokens": 32_768}
+        assert GatewayRunner._agent_config_signature("m", small, [], "") != (
+            GatewayRunner._agent_config_signature("m", large, [], "")
+        )
+
 
     def test_cache_keys_key_order_does_not_matter(self):
         """Signature must be stable regardless of dict key insertion order."""
@@ -165,7 +174,11 @@ class TestExtractCacheBustingConfig:
                     "micro_compact_every_n_turns": 2,
                     "micro_compact_defrag_threshold_tokens": 4000,
                     "target_ratio": 0.3,
+                    "protect_first_n": 4,
                     "protect_last_n": 25,
+                    "max_attempts": 5,
+                    "abort_on_summary_failure": True,
+                    "idle_compact_after_seconds": 900,
                     "codex_app_server_auto": "hermes",
                     "some_other_key": "ignored",
                 }
@@ -182,8 +195,51 @@ class TestExtractCacheBustingConfig:
         assert out["compression.micro_compact_every_n_turns"] == 2
         assert out["compression.micro_compact_defrag_threshold_tokens"] == 4000
         assert out["compression.target_ratio"] == 0.3
+        assert out["compression.protect_first_n"] == 4
         assert out["compression.protect_last_n"] == 25
+        assert out["compression.max_attempts"] == 5
+        assert out["compression.abort_on_summary_failure"] is True
+        assert out["compression.idle_compact_after_seconds"] == 900
         assert out["compression.codex_app_server_auto"] == "hermes"
+
+    @pytest.mark.parametrize(
+        "key,first,second",
+        [
+            ("protect_first_n", 3, 5),
+            ("max_attempts", 3, 4),
+            ("abort_on_summary_failure", False, True),
+            ("idle_compact_after_seconds", 0, 600),
+        ],
+    )
+    def test_frozen_compression_setting_change_busts_cache(self, key, first, second):
+        from gateway.run import GatewayRunner
+
+        runtime = {"api_key": "k", "base_url": "u", "provider": "p"}
+        first_keys = GatewayRunner._extract_cache_busting_config({"compression": {key: first}})
+        second_keys = GatewayRunner._extract_cache_busting_config({"compression": {key: second}})
+        assert GatewayRunner._agent_config_signature("m", runtime, [], "", cache_keys=first_keys) != (
+            GatewayRunner._agent_config_signature("m", runtime, [], "", cache_keys=second_keys)
+        )
+
+    @pytest.mark.parametrize(
+        "first,second",
+        [
+            ({"context": {"engine": "compressor"}}, {"context": {"engine": "lcm"}}),
+            (
+                {"auxiliary": {"compression": {"context_length": 131_072}}},
+                {"auxiliary": {"compression": {"context_length": 262_144}}},
+            ),
+        ],
+    )
+    def test_frozen_nested_setting_change_busts_cache(self, first, second):
+        from gateway.run import GatewayRunner
+
+        runtime = {"api_key": "k", "base_url": "u", "provider": "p"}
+        first_keys = GatewayRunner._extract_cache_busting_config(first)
+        second_keys = GatewayRunner._extract_cache_busting_config(second)
+        assert GatewayRunner._agent_config_signature("m", runtime, [], "", cache_keys=first_keys) != (
+            GatewayRunner._agent_config_signature("m", runtime, [], "", cache_keys=second_keys)
+        )
 
 
     def test_missing_keys_yield_none(self):
@@ -195,6 +251,7 @@ class TestExtractCacheBustingConfig:
         for section, key in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS:
             assert f"{section}.{key}" in out
             assert out[f"{section}.{key}"] is None
+        assert out["auxiliary.compression.context_length"] is None
 
     def test_non_dict_section_treated_as_missing(self):
         from gateway.run import GatewayRunner
@@ -213,6 +270,7 @@ class TestExtractCacheBustingConfig:
         out = GatewayRunner._extract_cache_busting_config(None)
         for section, key in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS:
             assert out[f"{section}.{key}"] is None
+        assert out["auxiliary.compression.context_length"] is None
         assert "tools.registry_generation" in out
 
     def test_extract_includes_live_tool_registry_generation(self, monkeypatch):

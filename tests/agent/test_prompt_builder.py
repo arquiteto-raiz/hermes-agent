@@ -81,9 +81,17 @@ class TestGuidanceConstants:
         assert "PR numbers" not in MEMORY_GUIDANCE
         assert "tool quirks" not in MEMORY_GUIDANCE
 
-    def test_session_search_guidance_is_simple_cross_session_recall(self):
-        assert "relevant cross-session context exists" in SESSION_SEARCH_GUIDANCE
-        assert "recent turns of the current session" not in SESSION_SEARCH_GUIDANCE
+    def test_session_search_guidance_routes_each_continuity_source(self):
+        assert "semantic-memory provider" in SESSION_SEARCH_GUIDANCE
+        assert "recall tool explicitly" in SESSION_SEARCH_GUIDANCE
+        assert "context-compaction summary" in SESSION_SEARCH_GUIDANCE
+        assert "working continuity" in SESSION_SEARCH_GUIDANCE
+        assert "session_search for exact prior decisions" in SESSION_SEARCH_GUIDANCE
+        assert "preserved transcripts" in SESSION_SEARCH_GUIDANCE
+        assert "exact quoted phrase or 2–4 distinctive anchors" in SESSION_SEARCH_GUIDANCE
+        assert "retry once with OR only when that result is empty or weak" in SESSION_SEARCH_GUIDANCE
+        assert "scope='lineage'" in SESSION_SEARCH_GUIDANCE
+        assert "role_filter='tool'" in SESSION_SEARCH_GUIDANCE
 
 
 # =========================================================================

@@ -11,6 +11,7 @@ from hermes_cli.prompt_size import (
     _SKILLS_BLOCK_RE,
     _build_inspection_agent,
     _compute_skills_breakdown,
+    _inspection_toolsets,
     compute_prompt_breakdown,
     render_breakdown,
 )
@@ -52,6 +53,19 @@ def test_runs_offline_without_credentials(isolated_home, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     data = compute_prompt_breakdown("cli")
     assert data["system_prompt"]["bytes"] > 0
+
+
+def test_desktop_inspection_uses_cli_base_plus_gui_surface(monkeypatch):
+    import agent.coding_context as coding_context
+    import hermes_cli.tools_config as tools_config
+
+    monkeypatch.setattr(coding_context, "coding_selection", lambda platform: None)
+    monkeypatch.setattr(
+        tools_config, "_get_platform_tools",
+        lambda _config, platform: {"terminal", "skills"} if platform == "cli" else set(),
+    )
+
+    assert _inspection_toolsets({}, "desktop") == ["desktop_ui", "project", "skills", "terminal"]
 
 
 
@@ -115,7 +129,6 @@ def test_skills_breakdown_attributes_demoted_category_shared_line(isolated_home)
         assert entry["index_line_total_bytes"] == shared_line_bytes
         assert entry["index_line_shared_bytes"] > 0
         assert entry["index_line_skill_count"] == 2
-
 
 
 
